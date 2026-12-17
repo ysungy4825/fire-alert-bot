@@ -18,7 +18,7 @@ jobs:
           python-version: '3.11'
 
       - name: Install dependencies
-        run: pip install feedparser requests gspread
+        run: pip install -U feedparser requests gspread google-genai
 
       - name: Run fire alert script
         env:
@@ -26,5 +26,6 @@ jobs:
           CHAT_ID: ${{ secrets.CHAT_ID }}
           GCP_SA_JSON: ${{ secrets.GCP_SA_JSON }}
           SHEET_ID: ${{ secrets.SHEET_ID }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           DATA_GO_KR_KEY: ${{ secrets.DATA_GO_KR_KEY }}
         run: python fire_alert.py
