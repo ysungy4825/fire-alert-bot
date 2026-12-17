@@ -1,3 +1,4 @@
+# === [v2.1 선택지 B 완성본] 언론사 RSS 8개 + 구글 35키워드 + AI 사건병합·S/A/B 등급화 ===
 import calendar
 import email.utils
 import hashlib
@@ -15,6 +16,8 @@ import gspread
 import requests
 from google import genai
 from google.genai import types
+
+VERSION_TAG = "v2.1 선택지 B"
 
 # 1. 보안 금고(Secrets)에서 설정값 불러오기 (추가 키 등록 불필요)
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
@@ -47,7 +50,6 @@ GOOGLE_KEYWORD_GROUPS = [
 ]
 
 # 5. 국내 주요 통신사·방송사 공식 RSS 직수신 목록 (개인 구독·모니터링 전용)
-# ※ 특정 언론사 피드를 제외하고 싶으면 해당 줄 맨 앞에 # 을 붙여 주석 처리하세요.
 DIRECT_RSS_FEEDS = [
     ("연합뉴스(최신)", "https://www.yna.co.kr/rss/news.xml"),
     ("연합뉴스(사회)", "https://www.yna.co.kr/rss/society.xml"),
@@ -80,7 +82,7 @@ FIRE_SIGNAL_REGEX = re.compile(
 
 KST = timezone(timedelta(hours=9))
 HTTP_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; PersonalFireMonitor/2.0)"
+    "User-Agent": "Mozilla/5.0 (compatible; PersonalFireMonitor/2.1)"
 }
 
 SYSTEM_INSTRUCTION = """당신은 10년 경력의 한국 재물손해사정사 실무 보좌 AI입니다.
@@ -164,9 +166,8 @@ def clean_html(raw_text):
 
 
 def normalize_title(title):
-    """언론사명·기호를 제거해 동일 제목 중복 호출을 1차 차단"""
     t = re.sub(r"\s*[-|·]\s*[^-|·]{2,20}$", "", title or "")
-    t = re.sub(r"\[[^\]]{1,12}\]", "", t)  # [속보], [종합] 등 말머리 제거
+    t = re.sub(r"\[[^\]]{1,12}\]", "", t)
     t = re.sub(r"[^가-힣a-zA-Z0-9]", "", t)
     return t.lower()
 
@@ -203,7 +204,6 @@ def fetch_rss_entries(url):
 
 
 def load_sheet_state(ws, now_kst):
-    """시트 전체를 1회 읽어 기존 ID·URL과 최근 48시간 사건 목록 구성"""
     all_rows = ws.get_all_values()
     existing_ids = set()
     existing_urls = set()
@@ -240,7 +240,6 @@ def load_sheet_state(ws, now_kst):
 
 
 def collect_direct_press_rss(cutoff_utc):
-    """국내 주요 통신사·방송사 공식 RSS 직수신 (포털 색인 지연 없는 초동 속보)"""
     collected = []
     ok_feeds = 0
 
@@ -276,7 +275,6 @@ def collect_direct_press_rss(cutoff_utc):
 
 
 def collect_google_rss(cutoff_utc):
-    """구글 뉴스 RSS 확장 키워드 7개 묶음(35개 키워드) 수집"""
     collected = []
     for group_name, group_query in GOOGLE_KEYWORD_GROUPS:
         full_query = f"{group_query} {GOOGLE_SEARCH_EXCLUDE}"
@@ -383,11 +381,9 @@ def process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc
     cutoff_utc = now_utc - timedelta(minutes=TIME_WINDOW_MINUTES)
     now_kst_str = now_utc.astimezone(KST).strftime("%Y-%m-%d %H:%M:%S")
 
-    # 1) 언론사 공식 RSS(원문·요약 풍부) 우선 배치 + 구글 RSS 보완
     raw_articles = collect_direct_press_rss(cutoff_utc) + collect_google_rss(cutoff_utc)
     raw_articles.sort(key=lambda x: (x["source"] == "구글RSS", -x["pub_utc"].timestamp()))
 
-    # 2) URL·제목 중복 및 1차 정밀 규칙 필터링
     candidates = []
     seen_urls = set(existing_urls)
     seen_norm_titles = set()
@@ -414,9 +410,9 @@ def process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc
 
     print(f"[1차 필터 완료] AI 분석 후보 {len(candidates)}건 (규칙 차단 {rule_blocked}건)")
     if not candidates:
+        print(f"[{VERSION_TAG} 완료] 신규 0건 (1차 필터 통과 후보 없음)")
         return
 
-    # 3) Gemini 최고 추론 분석 + 사건 병합 + S/A/B 차등 알림
     client = genai.Client(api_key=GEMINI_API_KEY)
     recent_map = {inc["id"]: inc for inc in recent_incidents}
 
@@ -448,7 +444,6 @@ def process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc
         kst_str = art["pub_utc"].astimezone(KST).strftime("%Y-%m-%d %H:%M:%S")
         kst_hhmm = art["pub_utc"].astimezone(KST).strftime("%m/%d %H:%M")
 
-        # (A) 기존 사건과 중복인 경우: 새 행을 만들지 않고 필요 시 기존 행 메모만 업데이트
         dup_id = str(result.get("duplicate_of_id", "")).strip()
         if dup_id and dup_id in recent_map:
             target = recent_map[dup_id]
@@ -482,7 +477,6 @@ def process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc
                 print(f"[중복 기사 스킵] {dup_id}와 동일 사건 | {art['title']}")
             continue
 
-        # (B) 신규 실제 화재 사건 등록 (기존 9개 열 구조 100% 유지)
         region = str(result.get("region", "")).strip()
         facility = str(result.get("facility_type", "")).strip() or art["keyword"]
         damage = str(result.get("estimated_damage", "")).strip() or "미상"
@@ -522,7 +516,6 @@ def process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc
         recent_map[art["item_id"]] = new_inc
         added_count += 1
 
-        # 등급별 텔레그램 차등 알림 (S·A급은 소리 알림, B급은 무음 알림)
         badge = {"S": "🚨 [S급 긴급", "A": "🔥 [A급 화재", "B": "📋 [B급 참고"}[grade]
         msg = (
             f"{badge} · {facility}]\n\n"
@@ -537,7 +530,7 @@ def process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc
         send_telegram(msg, silent=(grade == "B"))
 
     print(
-        f"[선택지 B 봇 완료] 신규 {added_count}건 | 후속업데이트 {merged_updated}건 "
+        f"[{VERSION_TAG} 완료] 신규 {added_count}건 | 후속업데이트 {merged_updated}건 "
         f"| 중복스킵 {merged_skipped}건 | AI차단 {ai_blocked}건"
     )
 
@@ -546,6 +539,7 @@ def parse_fire_api_items(response_text):
     text = response_text.strip()
     if text.startswith("{") or text.startswith("["):
         data = json.loads(text)
+        header = data.get("response", {}).get("header", {}) if isinstance(data, dict) else {}
         body = data.get("response", {}).get("body", {}) if isinstance(data, dict) else {}
         items_obj = body.get("items", [])
         if isinstance(items_obj, dict):
@@ -554,18 +548,22 @@ def parse_fire_api_items(response_text):
             items = items_obj
         else:
             items = []
-        return [items] if isinstance(items, dict) else items
+        items = [items] if isinstance(items, dict) else items
+        return items, header.get("resultCode", ""), header.get("resultMsg", "")
 
     if text.startswith("<"):
         root = ET.fromstring(text)
         err_msg = root.findtext(".//returnAuthMsg") or root.findtext(".//errMsg")
         if err_msg:
             raise RuntimeError(f"공공데이터포털 인증/응답 오류: {err_msg}")
-        return [
+        code = (root.findtext(".//resultCode") or "").strip()
+        msg = (root.findtext(".//resultMsg") or "").strip()
+        items = [
             {child.tag: (child.text or "").strip() for child in elem}
             for elem in root.findall(".//item")
         ]
-    return []
+        return items, code, msg
+    return [], "", ""
 
 
 def get_field(item, *names, default=""):
@@ -578,7 +576,6 @@ def get_field(item, *names, default=""):
 
 
 def check_fire_agency_api(ws, existing_ids, now_utc):
-    """소방청_화재정보서비스 보조 연동 (DATA_GO_KR_KEY 등록 시 자동 실행)"""
     if not DATA_GO_KR_KEY:
         return
 
@@ -599,7 +596,7 @@ def check_fire_agency_api(ws, existing_ids, now_utc):
     try:
         res = requests.get(url, params=params, timeout=15)
         res.raise_for_status()
-        items = parse_fire_api_items(res.text)
+        items, res_code, res_msg = parse_fire_api_items(res.text)
     except Exception as e:
         print(f"[소방청 API] 조회 실패 (뉴스 봇은 정상 완료): {e}")
         return
@@ -638,10 +635,12 @@ def check_fire_agency_api(ws, existing_ids, now_utc):
         )
         send_telegram(msg)
 
-    print(f"[소방청 API] 완료: 조회 {len(items)}개 관서 / 신규 진행 감지 {added_count}건")
+    status_info = f" (응답:{res_code} {res_msg})" if res_code or res_msg else ""
+    print(f"[소방청 API] 완료: 조회 {len(items)}개 관서 / 신규 진행 감지 {added_count}건{status_info}")
 
 
 def main():
+    print(f"=== [{VERSION_TAG}] 화재 알림 봇 실행 시작 ===")
     validate_env()
     ws = get_worksheet()
     now_utc = datetime.now(timezone.utc)
