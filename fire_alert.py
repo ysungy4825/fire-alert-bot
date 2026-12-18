@@ -1,4 +1,4 @@
-# === [v2.2 수집확장·버그수정] 언론사 RSS 12개 + 구글 확장검색(when:1d) + AI 사건병합·S/A/B 등급화 ===
+# === [v2.3 모델전환·오탐수정] 3.8-flash/3.5-flash-lite 자동폴백 + 문화재 오탐차단 + RSS 12개 ===
 import calendar
 import email.utils
 import hashlib
@@ -17,9 +17,9 @@ import requests
 from google import genai
 from google.genai import types
 
-VERSION_TAG = "v2.2 수집확장"
+VERSION_TAG = "v2.3 모델전환·오탐수정"
 
-# 1. 보안 금고(Secrets)에서 설정값 불러오기 (추가 키 등록 불필요)
+# 1. 보안 금고(Secrets)에서 설정값 불러오기
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
 CHAT_ID = os.environ.get("CHAT_ID", "").strip()
 GCP_SA_JSON = os.environ.get("GCP_SA_JSON", "").strip()
@@ -27,18 +27,21 @@ SHEET_ID = os.environ.get("SHEET_ID", "").strip()
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 DATA_GO_KR_KEY = os.environ.get("DATA_GO_KR_KEY", "").strip()
 
-# 2. Gemini 모델 및 최고 추론 설정
-GEMINI_MODEL = "gemini-4-hydrogen"
-GEMINI_THINKING_LEVEL = "xhigh"
+# 2. Gemini 모델 폴백 체인 (무료 한도·과부하 시 다음 모델로 자동 전환)
+# gemini-3.8-flash 허용 thinking_level: low, medium, high (minimal/xhigh 미지원)
+GEMINI_MODEL_CHAIN = [
+    ("gemini-3.8-flash", "medium"),
+    ("gemini-3.5-flash-lite", None),
+]
 
 # 3. 수집 범위 및 알림 분리 설정
-TIME_WINDOW_MINUTES = 180         # 색인·크론 지연 누락 방지를 위해 최근 3시간 탐색 (중복은 URL·48시간 AI 병합으로 차단)
+TIME_WINDOW_MINUTES = 180         # 최근 3시간 탐색 (중복은 URL·48시간 AI 병합으로 차단)
 RECENT_INCIDENT_HOURS = 48        # 최근 48시간 시트 기록과 대조해 사건 중복 병합
-MAX_AI_CALLS_PER_RUN = 25         # 1회 실행 최대 AI 분석 수
-AI_CALL_DELAY_SECONDS = 2.0       # AI 호출 간격(초)
-SEND_TELEGRAM_FOR_B = False       # B급은 시트에만 자동 적재(즉시 푸시는 S/A급만 발송, 원하면 True로 변경)
+MAX_AI_CALLS_PER_RUN = 20         # 1회 실행 최대 AI 분석 수
+AI_CALL_DELAY_SECONDS = 3.0       # 분당 호출 제한(RPM) 보호용 간격(초)
+SEND_TELEGRAM_FOR_B = False       # B급은 시트에만 적재 (즉시 푸시는 S/A급만 발송, 원하면 True)
 
-# 4. 구글 뉴스 RSS 확장 키워드 (따옴표 해제 + when:1d로 최신 24시간 기사 우선 수집)
+# 4. 구글 뉴스 RSS 확장 키워드 (최신 24시간 우선 수집)
 GOOGLE_SEARCH_EXCLUDE = "-점검 -예방 -간담회 -훈련 -캠페인 -지도방문 -협약"
 GOOGLE_KEYWORD_GROUPS = [
     ("제조·공장", '(공장 OR 제조업체 OR 제조업 OR 산단 OR 공단 OR 작업장) (화재 OR 불 OR 전소 OR 완진) when:1d'),
@@ -67,7 +70,7 @@ DIRECT_RSS_FEEDS = [
     ("중부매일(전체)", "https://www.jbnews.com/rss/allArticle.xml"),
 ]
 
-# 6. 1차 정밀 규칙 필터 ('당부' 제거: 실제 화재 대피 당부 속보 오차단 방지)
+# 6. 1차 정밀 규칙 필터
 TITLE_EXCLUDE_WORDS = [
     "점검", "예방", "간담회", "훈련", "캠페인", "지도방문", "정책소통",
     "안전수칙", "준수", "홍보", "교육", "협약", "MOU", "표창",
@@ -79,9 +82,9 @@ TITLE_EXCLUDE_WORDS = [
     "지원사업", "무상 보급", "소화기 전달", "의용소방대", "소방안전대책", "경진대회",
 ]
 
-# '창고 불', '상가 불' 등 시설명 직후의 '불' 패턴까지 포착하되 '불법/불만/불구속'은 배제
+# (?<!문)화재: '문화재', '문화재단' 오탐 차단 (실제 '문화재 화재'는 뒤의 '화재'로 정상 포착)
 FIRE_SIGNAL_REGEX = re.compile(
-    r"화재|전소|반소|완진|초진|화마|불길|발화|방화|실화|소실|불타|연소\s*확대|"
+    r"(?<!문)화재|전소|반소|완진|초진|화마|불길|발화|방화|실화|소실|불타|연소\s*확대|"
     r"대응\s*[123]단계|큰불|불나|불났|불\s*(?:나|났|번져|번지|타|탄|꺼)|"
     r"불이\s*(?:나|났|번져|번지)|"
     r"(?:공장|창고|상가|건물|주택|축사|돈사|계사|우사|양계장|시장|식당|음식점|점포|모텔|호텔|아파트|빌라|하우스|작업장|물류|센터|산단|공단|시설|서|에|로|내)\s*불(?:$|[^가-힣])"
@@ -89,7 +92,7 @@ FIRE_SIGNAL_REGEX = re.compile(
 
 KST = timezone(timedelta(hours=9))
 HTTP_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; PersonalFireMonitor/2.2)"
+    "User-Agent": "Mozilla/5.0 (compatible; PersonalFireMonitor/2.3)"
 }
 
 SYSTEM_INSTRUCTION = """당신은 10년 경력의 한국 재물손해사정사 실무 보좌 AI입니다.
@@ -321,25 +324,28 @@ def collect_google_rss(cutoff_utc):
     return collected
 
 
-def call_gemini_once(client, prompt, level):
+def call_gemini_once(client, model_name, prompt, thinking_level=None):
+    cfg_kwargs = {
+        "system_instruction": SYSTEM_INSTRUCTION,
+        "response_mime_type": "application/json",
+        "max_output_tokens": 8192,
+    }
+    if thinking_level:
+        cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=thinking_level)
+
     response = client.models.generate_content(
-        model=GEMINI_MODEL,
+        model=model_name,
         contents=prompt,
-        config=types.GenerateContentConfig(
-            system_instruction=SYSTEM_INSTRUCTION,
-            thinking_config=types.ThinkingConfig(thinking_level=level),
-            response_mime_type="application/json",
-            max_output_tokens=16384,
-        ),
+        config=types.GenerateContentConfig(**cfg_kwargs),
     )
     text = (response.text or "").strip()
     if not text:
-        raise ValueError("응답 텍스트가 비어 있음(토큰 소진 가능)")
+        raise ValueError("응답 텍스트가 비어 있음")
     text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.DOTALL).strip()
     return json.loads(text)
 
 
-def analyze_article_with_gemini(client, article, recent_incidents, now_kst_str):
+def analyze_article_with_gemini(client, article, recent_incidents, now_kst_str, exhausted_models):
     pub_kst_str = article["pub_utc"].astimezone(KST).strftime("%Y-%m-%d %H:%M:%S")
     if recent_incidents:
         lines = []
@@ -363,17 +369,23 @@ def analyze_article_with_gemini(client, article, recent_incidents, now_kst_str):
         "위 기사를 판별하고 중복 병합 여부와 영업 등급(S/A/B/C)을 JSON으로 답하세요."
     )
 
-    primary_level = GEMINI_THINKING_LEVEL
-    if "carbon" in GEMINI_MODEL.lower() and primary_level == "xhigh":
-        primary_level = "high"
+    last_err = None
+    for model_name, level in GEMINI_MODEL_CHAIN:
+        if model_name in exhausted_models:
+            continue
+        try:
+            return call_gemini_once(client, model_name, prompt, level)
+        except Exception as e:
+            last_err = e
+            err_str = str(e)
+            if "429" in err_str and ("PerDay" in err_str or "free_tier_requests" in err_str):
+                print(f"[AI 한도 초과] {model_name} 일일 한도 도달 -> 다음 모델로 자동 전환")
+                exhausted_models.add(model_name)
+            else:
+                print(f"[AI 폴백] {model_name} 오류({err_str[:120]}) -> 다음 모델로 재시도")
+                time.sleep(2.0)
 
-    try:
-        return call_gemini_once(client, prompt, primary_level)
-    except Exception as e:
-        if primary_level == "xhigh":
-            print(f"[AI 재시도] xhigh 오류({e}) -> high로 재분석")
-            return call_gemini_once(client, prompt, "high")
-        raise
+    raise RuntimeError(f"사용 가능한 모든 Gemini 모델 실패: {last_err}")
 
 
 def extract_appended_row_num(append_resp):
@@ -423,6 +435,7 @@ def process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc
 
     client = genai.Client(api_key=GEMINI_API_KEY)
     recent_map = {inc["id"]: inc for inc in recent_incidents}
+    exhausted_models = set()
 
     added_count = 0
     merged_updated = 0
@@ -430,11 +443,17 @@ def process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc
     ai_blocked = 0
 
     for idx, art in enumerate(candidates[:MAX_AI_CALLS_PER_RUN]):
+        if len(exhausted_models) >= len(GEMINI_MODEL_CHAIN):
+            print("[AI 중단] 설정된 모든 모델의 일일 무료 한도가 소진되어 이번 실행을 종료합니다.")
+            break
+
         if idx > 0:
             time.sleep(AI_CALL_DELAY_SECONDS)
 
         try:
-            result = analyze_article_with_gemini(client, art, recent_incidents, now_kst_str)
+            result = analyze_article_with_gemini(
+                client, art, recent_incidents, now_kst_str, exhausted_models
+            )
         except Exception as e:
             print(f"[AI 오류] 건너뜀: {e} | {art['title']}")
             continue
@@ -443,7 +462,6 @@ def process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc
         grade = str(result.get("grade", "C")).strip().upper()
         reason = str(result.get("reason", "")).strip()
 
-        # 수정: 실제 신규 화재이면서 S/A/B급이면 주택·소규모(is_commercial_target=false)도 시트에 적재
         if (not is_real) or grade not in ("S", "A", "B"):
             ai_blocked += 1
             print(f"[2차 AI 차단] grade={grade} | {reason} | {art['title']}")
