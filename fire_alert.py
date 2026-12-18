@@ -1,4 +1,4 @@
-# === [v2.1 선택지 B 완성본] 언론사 RSS 8개 + 구글 35키워드 + AI 사건병합·S/A/B 등급화 ===
+# === [v2.2 수집확장·버그수정] 언론사 RSS 12개 + 구글 확장검색(when:1d) + AI 사건병합·S/A/B 등급화 ===
 import calendar
 import email.utils
 import hashlib
@@ -17,7 +17,7 @@ import requests
 from google import genai
 from google.genai import types
 
-VERSION_TAG = "v2.1 선택지 B"
+VERSION_TAG = "v2.2 수집확장"
 
 # 1. 보안 금고(Secrets)에서 설정값 불러오기 (추가 키 등록 불필요)
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
@@ -27,29 +27,31 @@ SHEET_ID = os.environ.get("SHEET_ID", "").strip()
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 DATA_GO_KR_KEY = os.environ.get("DATA_GO_KR_KEY", "").strip()
 
-# 2. Gemini 모델 및 최고 추론 설정 (옵션 A: 무료 + 최고 추론 xhigh)
+# 2. Gemini 모델 및 최고 추론 설정
 GEMINI_MODEL = "gemini-4-hydrogen"
 GEMINI_THINKING_LEVEL = "xhigh"
 
-# 3. 수집 범위 및 API 보호 설정
-TIME_WINDOW_MINUTES = 60          # 최근 60분 이내 기사 탐색
+# 3. 수집 범위 및 알림 분리 설정
+TIME_WINDOW_MINUTES = 180         # 색인·크론 지연 누락 방지를 위해 최근 3시간 탐색 (중복은 URL·48시간 AI 병합으로 차단)
 RECENT_INCIDENT_HOURS = 48        # 최근 48시간 시트 기록과 대조해 사건 중복 병합
-MAX_AI_CALLS_PER_RUN = 15         # 무료 티어 분당 한도 보호용 1회 실행 최대 AI 분석 수
+MAX_AI_CALLS_PER_RUN = 25         # 1회 실행 최대 AI 분석 수
 AI_CALL_DELAY_SECONDS = 2.0       # AI 호출 간격(초)
+SEND_TELEGRAM_FOR_B = False       # B급은 시트에만 자동 적재(즉시 푸시는 S/A급만 발송, 원하면 True로 변경)
 
-# 4. 구글 뉴스 RSS 확장 키워드 (35개 키워드를 7개 OR 묶음으로 효율 수집)
-GOOGLE_SEARCH_EXCLUDE = "-점검 -예방 -간담회 -훈련 -캠페인 -지도방문 -당부 -협약"
+# 4. 구글 뉴스 RSS 확장 키워드 (따옴표 해제 + when:1d로 최신 24시간 기사 우선 수집)
+GOOGLE_SEARCH_EXCLUDE = "-점검 -예방 -간담회 -훈련 -캠페인 -지도방문 -협약"
 GOOGLE_KEYWORD_GROUPS = [
-    ("제조·공장", '("공장 화재" OR "공장 불" OR "제조업체 화재" OR "산업단지 화재" OR "공단 불")'),
-    ("산단·작업장", '("지식산업센터 화재" OR "폐기물 화재" OR "재활용업체 화재" OR "작업장 화재")'),
-    ("물류·창고", '("물류창고 화재" OR "물류센터 화재" OR "물류센터 불" OR "저온창고 화재" OR "냉동창고 불" OR "자재창고 화재")'),
-    ("상가·시장", '("상가 화재" OR "상가 불" OR "음식점 화재" OR "전통시장 화재" OR "시장 화재")'),
-    ("숙박·다중시설", '("숙박시설 화재" OR "모텔 화재" OR "사우나 화재" OR "요양원 화재" OR "오피스텔 화재")'),
-    ("축사·농업·태양광", '("축사 화재" OR "돈사 불" OR "계사 화재" OR "우사 화재" OR "비닐하우스 화재" OR "태양광 화재")'),
-    ("대형화재·대응", '("화재 대응 1단계" OR "화재 대응 2단계" OR "건물 전소" OR "연소 확대")'),
+    ("제조·공장", '(공장 OR 제조업체 OR 제조업 OR 산단 OR 공단 OR 작업장) (화재 OR 불 OR 전소 OR 완진) when:1d'),
+    ("물류·창고", '(물류창고 OR 물류센터 OR 저온창고 OR 냉동창고 OR 자재창고 OR 창고) (화재 OR 불 OR 전소) when:1d'),
+    ("상가·시장·식당", '(상가 OR 음식점 OR 식당 OR 전통시장 OR 시장 OR 점포 OR 마트) (화재 OR 불 OR 전소) when:1d'),
+    ("숙박·다중·건물", '(숙박시설 OR 모텔 OR 호텔 OR 사우나 OR 요양원 OR 오피스텔 OR 상가주택 OR 건물) (화재 OR 불) when:1d'),
+    ("축사·농업·태양광", '(축사 OR 돈사 OR 계사 OR 우사 OR 양계장 OR 비닐하우스 OR 태양광) (화재 OR 불) when:1d'),
+    ("대형·폐기물·대응", '(폐기물 OR 재활용 OR 지식산업센터 OR "대응 1단계" OR "대응 2단계" OR 전소 OR 연소) 화재 when:1d'),
+    ("충청권·지역단신", '(대전 OR 세종 OR 충남 OR 충북 OR 천안 OR 청주 OR 아산 OR 음성 OR 진천 OR 당진 OR 서산) (화재 OR 불) when:1d'),
+    ("지역지·뉴스1보완", '(화재 OR 전소 OR 완진) (site:joongdo.co.kr OR site:inews365.com OR site:news1.kr) when:1d'),
 ]
 
-# 5. 국내 주요 통신사·방송사 공식 RSS 직수신 목록 (개인 구독·모니터링 전용)
+# 5. 국내 주요 통신사·방송사·충청권 지역지 공식 RSS 직수신 목록 (총 12개)
 DIRECT_RSS_FEEDS = [
     ("연합뉴스(최신)", "https://www.yna.co.kr/rss/news.xml"),
     ("연합뉴스(사회)", "https://www.yna.co.kr/rss/society.xml"),
@@ -59,12 +61,16 @@ DIRECT_RSS_FEEDS = [
     ("뉴시스(수도권)", "https://www.newsis.com/RSS/met.xml"),
     ("뉴시스(지방)", "https://www.newsis.com/RSS/whol.xml"),
     ("SBS(속보)", "https://news.sbs.co.kr/news/newsflashRssFeed.do"),
+    ("대전일보(전체)", "https://www.daejonilbo.com/rss/allArticle.xml"),
+    ("충청투데이(전체)", "https://www.cctoday.co.kr/rss/allArticle.xml"),
+    ("동양일보(전체)", "https://www.dynews.co.kr/rss/allArticle.xml"),
+    ("중부매일(전체)", "https://www.jbnews.com/rss/allArticle.xml"),
 ]
 
-# 6. 1차 정밀 규칙 필터 (홍보·점검·과거 재판·정책 기사 즉시 차단)
+# 6. 1차 정밀 규칙 필터 ('당부' 제거: 실제 화재 대피 당부 속보 오차단 방지)
 TITLE_EXCLUDE_WORDS = [
     "점검", "예방", "간담회", "훈련", "캠페인", "지도방문", "정책소통",
-    "안전수칙", "준수", "당부", "홍보", "교육", "협약", "MOU", "표창",
+    "안전수칙", "준수", "홍보", "교육", "협약", "MOU", "표창",
     "시상", "기부", "성금", "보험료", "특약", "조례", "법안", "위촉",
     "취임", "인사", "부고", "모집", "채용", "컨설팅", "화재안전",
     "소방서장", "소방본부장", "안전점검", "현장점검", "예방수칙",
@@ -73,36 +79,38 @@ TITLE_EXCLUDE_WORDS = [
     "지원사업", "무상 보급", "소화기 전달", "의용소방대", "소방안전대책", "경진대회",
 ]
 
-# '불법', '불구속', '불만' 등에 반응하지 않도록 실제 화재 문맥만 정밀 감지
+# '창고 불', '상가 불' 등 시설명 직후의 '불' 패턴까지 포착하되 '불법/불만/불구속'은 배제
 FIRE_SIGNAL_REGEX = re.compile(
-    r"화재|전소|반소|완진|초진|화마|불길|발화|방화|실화|연소\s*확대|"
+    r"화재|전소|반소|완진|초진|화마|불길|발화|방화|실화|소실|불타|연소\s*확대|"
     r"대응\s*[123]단계|큰불|불나|불났|불\s*(?:나|났|번져|번지|타|탄|꺼)|"
-    r"불이\s*(?:나|났|번져|번지)|(?:서|에|로)\s*불(?:$|[^가-힣])"
+    r"불이\s*(?:나|났|번져|번지)|"
+    r"(?:공장|창고|상가|건물|주택|축사|돈사|계사|우사|양계장|시장|식당|음식점|점포|모텔|호텔|아파트|빌라|하우스|작업장|물류|센터|산단|공단|시설|서|에|로|내)\s*불(?:$|[^가-힣])"
 )
 
 KST = timezone(timedelta(hours=9))
 HTTP_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; PersonalFireMonitor/2.1)"
+    "User-Agent": "Mozilla/5.0 (compatible; PersonalFireMonitor/2.2)"
 }
 
 SYSTEM_INSTRUCTION = """당신은 10년 경력의 한국 재물손해사정사 실무 보좌 AI입니다.
 입력된 [신규 기사]와 [최근 48시간 시트에 등록된 화재 목록]을 정밀하게 추론하여 아래 3가지를 판별하세요.
 
 [1. 실제 신규 국내 화재 여부 — 아래에 해당하면 반드시 is_real_recent_fire=false]
-- 소방서·지자체의 화재예방, 안전점검, 현장지도, 간담회, 훈련, 캠페인, 당부, 지원사업 보도자료
+- 소방서·지자체의 화재예방, 안전점검, 현장지도, 간담회, 훈련, 캠페인, 지원사업 보도자료
 - 과거(수주·수개월·수년 전) 화재에 대한 재판, 판결, 기소, 보상 합의, 추모, 국정감사, 통계 분석 기사
 - 해외(외국)에서 발생한 화재
-- 단순 쓰레기·들불·단독 소형 차량 화재·담배꽁초 등 재물손해사정 영업 대상이 아닌 경미한 사건
+- 단순 쓰레기·들불·단독 소형 차량 화재·담배꽁초·건물 피해 없는 단순 임야 산불
 
 [2. 사건 중복 병합 판정]
 - [최근 48시간 등록 목록]과 같은 장소·같은 시설의 동일 화재 사건이라면 duplicate_of_id에 해당 기존 ID를 정확히 적으세요.
 - 동일 사건이라도 '완진/초진 전환, 소방서 추산 피해액 발표, 대응 단계 격상, 인접 연소 확인, 구체적 소재지/상호 공개' 등 영업에 유의미한 새 정보가 있다면 has_meaningful_update=true로 두고 update_note에 새 정보만 한 줄로 요약하세요. 단순 중복 보도면 has_meaningful_update=false로 두세요.
 
-[3. 영업 우선순위 등급 (grade)]
+[3. 영업 우선순위 등급 (grade) — 초동 기사 누락 방지 원칙]
+- 초동 화재 속보는 피해액이나 소실 면적이 '미상'인 경우가 대부분입니다. 공장·창고·상가·작업장·축사·건물·주택 등 실제 건축물/시설 화재라면 피해액이 적혀 있지 않더라도 절대 C급으로 버리지 말고 최소 A급 또는 B급으로 분류하세요.
 - "S": 대응 1단계 이상, 공장·물류센터·대형상가·축사 전소/반소, 추산 피해액 5천만 원 이상, 인접 건물 연소 발생
-- "A": 중소형 공장·상가·음식점·창고·축사·숙박시설 등 영업 가치가 높은 상업·산업용 화재
-- "B": 경미한 부분 화재, 단순 그을음, 단독주택·소규모 점포 등 참고용
-- "C": 영업 대상 아님(제외)
+- "A": 중소형 공장·제조업체·창고·작업장·상가·음식점·축사·숙박시설 등 상업·산업용 화재 (피해액 미상 초동 속보 포함)
+- "B": 단독·다가구·아파트 주택 화재, 비닐하우스, 소규모 점포, 피해 규모가 불명확하거나 경미한 건물 부분 화재 (시트 적재용)
+- "C": 영업 대상 아님(제외: 단순 차량·쓰레기·들불·단순 임야 산불·홍보·과거 사건·해외 사건)
 
 반드시 아래 JSON 형식으로만 응답하세요:
 {
@@ -113,7 +121,7 @@ SYSTEM_INSTRUCTION = """당신은 10년 경력의 한국 재물손해사정사 �
   "update_note": "중복 사건에 덧붙일 새 핵심 정보 (없으면 빈 문자열)",
   "grade": "S" 또는 "A" 또는 "B" 또는 "C",
   "region": "기사에서 확인되는 시·도, 시·군·구, 읍·면·동·산단명 (모르면 빈 문자열)",
-  "facility_type": "공장/물류창고/상가/축사/복합건물/특수시설/기타 중 하나",
+  "facility_type": "공장/물류창고/상가/축사/주택/복합건물/특수시설/기타 중 하나",
   "estimated_damage": "추정 피해액 또는 소실 규모(전소/반소 등, 모르면 미상)",
   "liability_issue": "인접 건물 연소·제3자 피해 등 배상책임 쟁점 (없으면 없음)",
   "status": "진행중/초진/완진/감식예정/미상 중 하나",
@@ -309,7 +317,7 @@ def collect_google_rss(cutoff_utc):
 
         time.sleep(0.3)
 
-    print(f"[구글 RSS] 7개 그룹(35키워드) / 최근 {TIME_WINDOW_MINUTES}분 원시 기사 {len(collected)}건")
+    print(f"[구글 RSS] {len(GOOGLE_KEYWORD_GROUPS)}개 그룹 / 최근 {TIME_WINDOW_MINUTES}분 원시 기사 {len(collected)}건")
     return collected
 
 
@@ -408,7 +416,7 @@ def process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc
         art["item_id"] = item_id
         candidates.append(art)
 
-    print(f"[1차 필터 완료] AI 분석 후보 {len(candidates)}건 (규칙 차단 {rule_blocked}건)")
+    print(f"[1차 필터 완료] 원시 {len(raw_articles)}건 -> AI 분석 후보 {len(candidates)}건 (규칙 차단 {rule_blocked}건)")
     if not candidates:
         print(f"[{VERSION_TAG} 완료] 신규 0건 (1차 필터 통과 후보 없음)")
         return
@@ -432,11 +440,11 @@ def process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc
             continue
 
         is_real = bool(result.get("is_real_recent_fire"))
-        is_target = bool(result.get("is_commercial_target"))
         grade = str(result.get("grade", "C")).strip().upper()
         reason = str(result.get("reason", "")).strip()
 
-        if not (is_real and is_target) or grade not in ("S", "A", "B"):
+        # 수정: 실제 신규 화재이면서 S/A/B급이면 주택·소규모(is_commercial_target=false)도 시트에 적재
+        if (not is_real) or grade not in ("S", "A", "B"):
             ai_blocked += 1
             print(f"[2차 AI 차단] grade={grade} | {reason} | {art['title']}")
             continue
@@ -516,18 +524,19 @@ def process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc
         recent_map[art["item_id"]] = new_inc
         added_count += 1
 
-        badge = {"S": "🚨 [S급 긴급", "A": "🔥 [A급 화재", "B": "📋 [B급 참고"}[grade]
-        msg = (
-            f"{badge} · {facility}]\n\n"
-            f"📍 지역: {region or '기사 본문 확인 필요'}\n"
-            f"💥 피해·규모: {damage} ({status})\n"
-            f"⚖️ 연소·배상: {liability}\n"
-            f"📝 요약: {summary}\n"
-            f"📰 제목: {art['title']}\n"
-            f"⏰ 시각: {kst_str} ({art['source']})\n"
-            f"🔗 링크: {art['link']}"
-        )
-        send_telegram(msg, silent=(grade == "B"))
+        if grade in ("S", "A") or SEND_TELEGRAM_FOR_B:
+            badge = {"S": "🚨 [S급 긴급", "A": "🔥 [A급 화재", "B": "📋 [B급 참고"}[grade]
+            msg = (
+                f"{badge} · {facility}]\n\n"
+                f"📍 지역: {region or '기사 본문 확인 필요'}\n"
+                f"💥 피해·규모: {damage} ({status})\n"
+                f"⚖️ 연소·배상: {liability}\n"
+                f"📝 요약: {summary}\n"
+                f"📰 제목: {art['title']}\n"
+                f"⏰ 시각: {kst_str} ({art['source']})\n"
+                f"🔗 링크: {art['link']}"
+            )
+            send_telegram(msg, silent=(grade == "B"))
 
     print(
         f"[{VERSION_TAG} 완료] 신규 {added_count}건 | 후속업데이트 {merged_updated}건 "
