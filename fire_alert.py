@@ -1,4 +1,4 @@
-# === [v2.3 모델전환·오탐수정] 3.8-flash/3.5-flash-lite 자동폴백 + 문화재 오탐차단 + RSS 12개 ===
+# === [v2.4 산재추가·후속알림제거·503재시도] 화재+공사현장 산재 통합 수집 + 후속 푸시 제거 + 시트 503 재시도 ===
 import calendar
 import email.utils
 import hashlib
@@ -17,7 +17,7 @@ import requests
 from google import genai
 from google.genai import types
 
-VERSION_TAG = "v2.3 모델전환·오탐수정"
+VERSION_TAG = "v2.4 산재추가·후속알림제거·503재시도"
 
 # 1. 보안 금고(Secrets)에서 설정값 불러오기
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
@@ -28,20 +28,19 @@ GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 DATA_GO_KR_KEY = os.environ.get("DATA_GO_KR_KEY", "").strip()
 
 # 2. Gemini 모델 폴백 체인 (무료 한도·과부하 시 다음 모델로 자동 전환)
-# gemini-3.8-flash 허용 thinking_level: low, medium, high (minimal/xhigh 미지원)
 GEMINI_MODEL_CHAIN = [
     ("gemini-3.8-flash", "medium"),
     ("gemini-3.5-flash-lite", None),
 ]
 
 # 3. 수집 범위 및 알림 분리 설정
-TIME_WINDOW_MINUTES = 180         # 최근 3시간 탐색 (중복은 URL·48시간 AI 병합으로 차단)
+TIME_WINDOW_MINUTES = 180         # 최근 3시간 탐색
 RECENT_INCIDENT_HOURS = 48        # 최근 48시간 시트 기록과 대조해 사건 중복 병합
 MAX_AI_CALLS_PER_RUN = 20         # 1회 실행 최대 AI 분석 수
 AI_CALL_DELAY_SECONDS = 3.0       # 분당 호출 제한(RPM) 보호용 간격(초)
-SEND_TELEGRAM_FOR_B = False       # B급은 시트에만 적재 (즉시 푸시는 S/A급만 발송, 원하면 True)
+SEND_TELEGRAM_FOR_B = False       # B급은 시트에만 적재 (즉시 푸시는 S/A급 신규 건만 발송)
 
-# 4. 구글 뉴스 RSS 확장 키워드 (최신 24시간 우선 수집)
+# 4. 구글 뉴스 RSS 확장 키워드 (화재 + 공사현장 산재)
 GOOGLE_SEARCH_EXCLUDE = "-점검 -예방 -간담회 -훈련 -캠페인 -지도방문 -협약"
 GOOGLE_KEYWORD_GROUPS = [
     ("제조·공장", '(공장 OR 제조업체 OR 제조업 OR 산단 OR 공단 OR 작업장) (화재 OR 불 OR 전소 OR 완진) when:1d'),
@@ -52,6 +51,7 @@ GOOGLE_KEYWORD_GROUPS = [
     ("대형·폐기물·대응", '(폐기물 OR 재활용 OR 지식산업센터 OR "대응 1단계" OR "대응 2단계" OR 전소 OR 연소) 화재 when:1d'),
     ("충청권·지역단신", '(대전 OR 세종 OR 충남 OR 충북 OR 천안 OR 청주 OR 아산 OR 음성 OR 진천 OR 당진 OR 서산) (화재 OR 불) when:1d'),
     ("지역지·뉴스1보완", '(화재 OR 전소 OR 완진) (site:joongdo.co.kr OR site:inews365.com OR site:news1.kr) when:1d'),
+    ("공사현장·산재", '("건설현장" OR "공사장" OR "공사현장" OR "중대재해") (추락 OR 끼임 OR 감전 OR 붕괴 OR 매몰 OR 사망 OR 심정지) when:1d'),
 ]
 
 # 5. 국내 주요 통신사·방송사·충청권 지역지 공식 RSS 직수신 목록 (총 12개)
@@ -67,7 +67,7 @@ DIRECT_RSS_FEEDS = [
     ("대전일보(전체)", "https://www.daejonilbo.com/rss/allArticle.xml"),
     ("충청투데이(전체)", "https://www.cctoday.co.kr/rss/allArticle.xml"),
     ("동양일보(전체)", "https://www.dynews.co.kr/rss/allArticle.xml"),
-    ("중부매일(전체)", "https://www.jbnews.com/rss/allArticle.xml"),
+    ("중부매일(전체)", "https://www.jbnews.co.kr/rss/allArticle.xml"),
 ]
 
 # 6. 1차 정밀 규칙 필터
@@ -80,9 +80,10 @@ TITLE_EXCLUDE_WORDS = [
     "징역", "집행유예", "기소", "송치", "선고", "항소", "배상 판결",
     "국정감사", "추모", "주기", "백서", "통계", "전년 대비",
     "지원사업", "무상 보급", "소화기 전달", "의용소방대", "소방안전대책", "경진대회",
+    "삼성화재", "메리츠화재", "흥국화재",
 ]
 
-# (?<!문)화재: '문화재', '문화재단' 오탐 차단 (실제 '문화재 화재'는 뒤의 '화재'로 정상 포착)
+# (?<!문)화재: '문화재', '문화재단' 오탐 차단
 FIRE_SIGNAL_REGEX = re.compile(
     r"(?<!문)화재|전소|반소|완진|초진|화마|불길|발화|방화|실화|소실|불타|연소\s*확대|"
     r"대응\s*[123]단계|큰불|불나|불났|불\s*(?:나|났|번져|번지|타|탄|꺼)|"
@@ -90,44 +91,59 @@ FIRE_SIGNAL_REGEX = re.compile(
     r"(?:공장|창고|상가|건물|주택|축사|돈사|계사|우사|양계장|시장|식당|음식점|점포|모텔|호텔|아파트|빌라|하우스|작업장|물류|센터|산단|공단|시설|서|에|로|내)\s*불(?:$|[^가-힣])"
 )
 
+# 공사현장·작업장 산업재해 신호어
+INDUSTRIAL_SIGNAL_REGEX = re.compile(
+    r"(?:건설현장|공사장|공사현장|신축\s*현장|철거\s*현장|작업장|공장).{0,20}(?:추락|끼임|감전|질식|매몰|압사|붕괴|사망|심정지|중상|부상|사고)|"
+    r"(?:추락|끼임|감전|질식|매몰|압사|붕괴).{0,20}(?:근로자|작업자|노동자|인부|현장|사망|심정지)|"
+    r"중대재해|산업재해|산재\s*사망"
+)
+
 KST = timezone(timedelta(hours=9))
 HTTP_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; PersonalFireMonitor/2.3)"
+    "User-Agent": "Mozilla/5.0 (compatible; PersonalFireMonitor/2.4)"
 }
 
-SYSTEM_INSTRUCTION = """당신은 10년 경력의 한국 재물손해사정사 실무 보좌 AI입니다.
-입력된 [신규 기사]와 [최근 48시간 시트에 등록된 화재 목록]을 정밀하게 추론하여 아래 3가지를 판별하세요.
+SYSTEM_INSTRUCTION = """당신은 10년 경력의 한국 재물·배상책임 손해사정사 실무 보좌 AI입니다.
+입력된 [신규 기사]와 [최근 48시간 시트에 등록된 사건 목록]을 정밀하게 추론하여 아래 3가지를 판별하세요.
 
-[1. 실제 신규 국내 화재 여부 — 아래에 해당하면 반드시 is_real_recent_fire=false]
-- 소방서·지자체의 화재예방, 안전점검, 현장지도, 간담회, 훈련, 캠페인, 지원사업 보도자료
-- 과거(수주·수개월·수년 전) 화재에 대한 재판, 판결, 기소, 보상 합의, 추모, 국정감사, 통계 분석 기사
-- 해외(외국)에서 발생한 화재
+[1. 실제 신규 국내 화재 또는 공사현장 산재 여부 — 아래에 해당하면 반드시 is_real_recent_incident=false]
+- 소방서·고용노동부·지자체의 예방, 안전점검, 현장지도, 간담회, 훈련, 캠페인, 지원사업 보도자료
+- 과거(수주·수개월·수년 전) 사고에 대한 재판, 판결, 기소, 보상 합의, 추모, 국정감사, 통계 분석 기사
+- 해외(외국)에서 발생한 화재 또는 사고
 - 단순 쓰레기·들불·단독 소형 차량 화재·담배꽁초·건물 피해 없는 단순 임야 산불
+- 단순 교통사고, 개인 등산·레저 사고 등 공사현장·사업장 산재와 무관한 사고
 
 [2. 사건 중복 병합 판정]
-- [최근 48시간 등록 목록]과 같은 장소·같은 시설의 동일 화재 사건이라면 duplicate_of_id에 해당 기존 ID를 정확히 적으세요.
-- 동일 사건이라도 '완진/초진 전환, 소방서 추산 피해액 발표, 대응 단계 격상, 인접 연소 확인, 구체적 소재지/상호 공개' 등 영업에 유의미한 새 정보가 있다면 has_meaningful_update=true로 두고 update_note에 새 정보만 한 줄로 요약하세요. 단순 중복 보도면 has_meaningful_update=false로 두세요.
+- [최근 48시간 등록 목록]과 같은 장소·같은 시설/현장의 동일 사건이라면 duplicate_of_id에 해당 기존 ID를 정확히 적으세요.
+- 동일 사건이라도 '완진/초진 전환, 피해액 발표, 사상자 수 확정, 대응 단계 격상, 인접 연소·원청 시공사 확인' 등 유의미한 새 정보가 있다면 has_meaningful_update=true로 두고 update_note에 새 정보만 한 줄로 요약하세요. 단순 중복 보도면 has_meaningful_update=false로 두세요.
 
 [3. 영업 우선순위 등급 (grade) — 초동 기사 누락 방지 원칙]
-- 초동 화재 속보는 피해액이나 소실 면적이 '미상'인 경우가 대부분입니다. 공장·창고·상가·작업장·축사·건물·주택 등 실제 건축물/시설 화재라면 피해액이 적혀 있지 않더라도 절대 C급으로 버리지 말고 최소 A급 또는 B급으로 분류하세요.
-- "S": 대응 1단계 이상, 공장·물류센터·대형상가·축사 전소/반소, 추산 피해액 5천만 원 이상, 인접 건물 연소 발생
-- "A": 중소형 공장·제조업체·창고·작업장·상가·음식점·축사·숙박시설 등 상업·산업용 화재 (피해액 미상 초동 속보 포함)
-- "B": 단독·다가구·아파트 주택 화재, 비닐하우스, 소규모 점포, 피해 규모가 불명확하거나 경미한 건물 부분 화재 (시트 적재용)
-- "C": 영업 대상 아님(제외: 단순 차량·쓰레기·들불·단순 임야 산불·홍보·과거 사건·해외 사건)
+- incident_type은 "화재" 또는 "산재" 중 하나로 분류하세요.
+- "S":
+  - [화재] 대응 1단계 이상, 공장·물류센터·대형상가·축사 전소/반소, 추산 피해액 5천만 원 이상, 인접 건물 연소 발생
+  - [산재] 공사현장·건설현장 사망(심정지 포함), 중대재해, 다수 사상자 발생, 구조물·비계·거푸집 대형 붕괴/매몰
+- "A":
+  - [화재] 중소형 공장·제조업체·창고·작업장·상가·음식점·축사·숙박시설 등 상업·산업용 화재 (피해액 미상 초동 속보 포함)
+  - [산재] 공사현장·사업장 추락·끼임·감전·질식·낙하물 중상 또는 배상책임·근재보험 검토 대상 사고
+- "B":
+  - [화재] 단독·다가구·아파트 주택 화재, 비닐하우스, 소규모 점포, 피해 규모 불명확/경미한 건물 부분 화재
+  - [산재] 경상 또는 피해 규모·현장 정보가 불명확한 소규모 작업장 사고 (시트 적재용)
+- "C": 영업 대상 아님(제외)
 
 반드시 아래 JSON 형식으로만 응답하세요:
 {
-  "is_real_recent_fire": true 또는 false,
+  "is_real_recent_incident": true 또는 false,
+  "incident_type": "화재" 또는 "산재",
   "is_commercial_target": true 또는 false,
   "duplicate_of_id": "기존 사건 ID 또는 빈 문자열",
   "has_meaningful_update": true 또는 false,
   "update_note": "중복 사건에 덧붙일 새 핵심 정보 (없으면 빈 문자열)",
   "grade": "S" 또는 "A" 또는 "B" 또는 "C",
-  "region": "기사에서 확인되는 시·도, 시·군·구, 읍·면·동·산단명 (모르면 빈 문자열)",
-  "facility_type": "공장/물류창고/상가/축사/주택/복합건물/특수시설/기타 중 하나",
-  "estimated_damage": "추정 피해액 또는 소실 규모(전소/반소 등, 모르면 미상)",
-  "liability_issue": "인접 건물 연소·제3자 피해 등 배상책임 쟁점 (없으면 없음)",
-  "status": "진행중/초진/완진/감식예정/미상 중 하나",
+  "region": "기사에서 확인되는 시·도, 시·군·구, 읍·면·동·현장명 (모르면 빈 문자열)",
+  "facility_type": "공장/물류창고/상가/축사/주택/복합건물/공사현장/특수시설/기타 중 하나",
+  "estimated_damage": "추정 피해액, 소실 규모 또는 사상자 규모 (모르면 미상)",
+  "liability_issue": "인접 연소·원청/하청 배상책임·근재/중대재해 쟁점 (없으면 없음)",
+  "status": "진행중/초진/완진/조사중/미상 중 하나",
   "summary": "영업 참고 핵심 한 줄 요약 (한국어 65자 이내)",
   "reason": "판정 근거 한 문장"
 }
@@ -149,11 +165,21 @@ def validate_env():
         raise ValueError(f"Secrets 누락: {', '.join(missing)}")
 
 
-def get_worksheet():
+def get_worksheet(max_retries=3):
     creds_dict = json.loads(GCP_SA_JSON)
-    gc = gspread.service_account_from_dict(creds_dict)
-    sh = gc.open_by_key(SHEET_ID)
-    return sh.worksheet("화재현황")
+    last_err = None
+    for attempt in range(1, max_retries + 1):
+        try:
+            gc = gspread.service_account_from_dict(creds_dict)
+            sh = gc.open_by_key(SHEET_ID)
+            return sh.worksheet("화재현황")
+        except Exception as e:
+            last_err = e
+            if attempt < max_retries:
+                wait_sec = attempt * 3
+                print(f"[시트 연결 재시도 {attempt}/{max_retries}] 오류({str(e)[:100]}) -> {wait_sec}초 후 재시도")
+                time.sleep(wait_sec)
+    raise last_err
 
 
 def send_telegram(message, silent=False):
@@ -187,9 +213,11 @@ def passes_rule_filter(title):
     for bad in TITLE_EXCLUDE_WORDS:
         if bad in title:
             return False, f"제외어({bad})"
-    if not FIRE_SIGNAL_REGEX.search(title):
-        return False, "화재 신호어 없음"
-    return True, "통과"
+    if FIRE_SIGNAL_REGEX.search(title):
+        return True, "화재통과"
+    if INDUSTRIAL_SIGNAL_REGEX.search(title):
+        return True, "산재통과"
+    return False, "신호어 없음"
 
 
 def parse_entry_pub_utc(entry, default_tz=timezone.utc):
@@ -318,7 +346,7 @@ def collect_google_rss(cutoff_utc):
                 "pub_utc": pub_utc,
             })
 
-        time.sleep(0.3)
+        time.sleep(1.2)
 
     print(f"[구글 RSS] {len(GOOGLE_KEYWORD_GROUPS)}개 그룹 / 최근 {TIME_WINDOW_MINUTES}분 원시 기사 {len(collected)}건")
     return collected
@@ -360,13 +388,13 @@ def analyze_article_with_gemini(client, article, recent_incidents, now_kst_str, 
 
     prompt = (
         f"현재 한국 시각: {now_kst_str}\n\n"
-        f"[최근 48시간 시트에 등록된 화재 목록]\n{recent_block}\n\n"
+        f"[최근 48시간 시트에 등록된 사건 목록]\n{recent_block}\n\n"
         f"[신규 분석 대상 기사]\n"
         f"- 출처: {article['source']} (분류: {article['keyword']})\n"
         f"- 발행시각: {pub_kst_str}\n"
         f"- 제목: {article['title']}\n"
         f"- 본문요약: {article['summary'][:600]}\n\n"
-        "위 기사를 판별하고 중복 병합 여부와 영업 등급(S/A/B/C)을 JSON으로 답하세요."
+        "위 기사를 판별하고 중복 병합 여부와 사건 유형(화재/산재), 영업 등급(S/A/B/C)을 JSON으로 답하세요."
     )
 
     last_err = None
@@ -458,7 +486,10 @@ def process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc
             print(f"[AI 오류] 건너뜀: {e} | {art['title']}")
             continue
 
-        is_real = bool(result.get("is_real_recent_fire"))
+        is_real = bool(result.get("is_real_recent_incident"))
+        incident_type = str(result.get("incident_type", "화재")).strip()
+        if incident_type not in ("화재", "산재"):
+            incident_type = "화재"
         grade = str(result.get("grade", "C")).strip().upper()
         reason = str(result.get("reason", "")).strip()
 
@@ -476,7 +507,8 @@ def process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc
             has_update = bool(result.get("has_meaningful_update"))
             update_note = str(result.get("update_note", "")).strip()
 
-            if has_update and update_note and target.get("row_num"):
+            # 후속 업데이트는 시트 메모(I열)에만 기록하고 텔레그램 푸시는 발송하지 않음
+            if has_update and update_note and target.get("row_num") and (art["item_id"] not in target["memo"]):
                 new_memo = f"{target['memo']}\n[후속 {kst_hhmm}] {update_note}".strip()
                 ws.update_cell(target["row_num"], 9, new_memo)
                 target["memo"] = new_memo
@@ -486,18 +518,10 @@ def process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc
                     ws.update_cell(target["row_num"], 6, new_region)
                     target["region"] = new_region
 
+                existing_urls.add(art["link"])
+                existing_ids.add(art["item_id"])
                 merged_updated += 1
-                print(f"[사건 병합 업데이트] {dup_id} <- {update_note}")
-
-                if grade == "S":
-                    msg = (
-                        f"🔄 [S급 후속 업데이트]\n\n"
-                        f"📍 지역: {target['region'] or '미상'}\n"
-                        f"📌 기존건: {target['title']}\n"
-                        f"🆕 추가정보: {update_note}\n"
-                        f"🔗 링크: {art['link']}"
-                    )
-                    send_telegram(msg, silent=True)
+                print(f"[사건 병합 업데이트(시트만 반영)] {dup_id} <- {update_note}")
             else:
                 merged_skipped += 1
                 print(f"[중복 기사 스킵] {dup_id}와 동일 사건 | {art['title']}")
@@ -510,9 +534,10 @@ def process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc
         status = str(result.get("status", "")).strip() or "미상"
         summary = str(result.get("summary", "")).strip() or reason
 
-        display_keyword = f"[{grade}급] {facility}"
-        display_title = f"[{grade}급] {art['title']}"
-        memo = f"상태:{status} | 피해:{damage} | 연소·배상:{liability} | {summary}"
+        type_tag = "·산재" if incident_type == "산재" else ""
+        display_keyword = f"[{grade}급{type_tag}] {facility}"
+        display_title = f"[{grade}급{type_tag}] {art['title']}"
+        memo = f"유형:{incident_type} | 상태:{status} | 피해:{damage} | 배상·쟁점:{liability} | {summary}"
 
         new_row = [
             art["item_id"],
@@ -529,6 +554,7 @@ def process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc
         appended_row_num = extract_appended_row_num(append_resp)
 
         existing_ids.add(art["item_id"])
+        existing_urls.add(art["link"])
         new_inc = {
             "row_num": appended_row_num,
             "id": art["item_id"],
@@ -543,12 +569,16 @@ def process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc
         added_count += 1
 
         if grade in ("S", "A") or SEND_TELEGRAM_FOR_B:
-            badge = {"S": "🚨 [S급 긴급", "A": "🔥 [A급 화재", "B": "📋 [B급 참고"}[grade]
+            if incident_type == "산재":
+                badge = {"S": "🚧 [S급 중대재해", "A": "⚠️ [A급 산재", "B": "📋 [B급 산재"}[grade]
+            else:
+                badge = {"S": "🚨 [S급 긴급", "A": "🔥 [A급 화재", "B": "📋 [B급 참고"}[grade]
+
             msg = (
                 f"{badge} · {facility}]\n\n"
                 f"📍 지역: {region or '기사 본문 확인 필요'}\n"
                 f"💥 피해·규모: {damage} ({status})\n"
-                f"⚖️ 연소·배상: {liability}\n"
+                f"⚖️ 배상·쟁점: {liability}\n"
                 f"📝 요약: {summary}\n"
                 f"📰 제목: {art['title']}\n"
                 f"⏰ 시각: {kst_str} ({art['source']})\n"
@@ -557,7 +587,7 @@ def process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc
             send_telegram(msg, silent=(grade == "B"))
 
     print(
-        f"[{VERSION_TAG} 완료] 신규 {added_count}건 | 후속업데이트 {merged_updated}건 "
+        f"[{VERSION_TAG} 완료] 신규 {added_count}건 | 시트병합 {merged_updated}건 "
         f"| 중복스킵 {merged_skipped}건 | AI차단 {ai_blocked}건"
     )
 
@@ -667,7 +697,7 @@ def check_fire_agency_api(ws, existing_ids, now_utc):
 
 
 def main():
-    print(f"=== [{VERSION_TAG}] 화재 알림 봇 실행 시작 ===")
+    print(f"=== [{VERSION_TAG}] 화재·산재 알림 봇 실행 시작 ===")
     validate_env()
     ws = get_worksheet()
     now_utc = datetime.now(timezone.utc)
