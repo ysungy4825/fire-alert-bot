@@ -1,4 +1,4 @@
-# === [v2.4 산재추가·후속알림제거·503재시도] 화재+공사현장 산재 통합 수집 + 후속 푸시 제거 + 시트 503 재시도 ===
+# === [v2.5 메모중복차단·병합강화·지역기본값] 후속ID차단 + 60건병합 + 지역미상기본값 + 산재통합 ===
 import calendar
 import email.utils
 import hashlib
@@ -17,7 +17,7 @@ import requests
 from google import genai
 from google.genai import types
 
-VERSION_TAG = "v2.4 산재추가·후속알림제거·503재시도"
+VERSION_TAG = "v2.5 메모중복차단·병합강화·지역기본값"
 
 # 1. 보안 금고(Secrets)에서 설정값 불러오기
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
@@ -36,6 +36,7 @@ GEMINI_MODEL_CHAIN = [
 # 3. 수집 범위 및 알림 분리 설정
 TIME_WINDOW_MINUTES = 180         # 최근 3시간 탐색
 RECENT_INCIDENT_HOURS = 48        # 최근 48시간 시트 기록과 대조해 사건 중복 병합
+MAX_RECENT_COMPARE = 60           # AI 중복 대조 시 전달할 최근 사건 최대 수 (기존 25 -> 60)
 MAX_AI_CALLS_PER_RUN = 20         # 1회 실행 최대 AI 분석 수
 AI_CALL_DELAY_SECONDS = 3.0       # 분당 호출 제한(RPM) 보호용 간격(초)
 SEND_TELEGRAM_FOR_B = False       # B급은 시트에만 적재 (즉시 푸시는 S/A급 신규 건만 발송)
@@ -67,7 +68,7 @@ DIRECT_RSS_FEEDS = [
     ("대전일보(전체)", "https://www.daejonilbo.com/rss/allArticle.xml"),
     ("충청투데이(전체)", "https://www.cctoday.co.kr/rss/allArticle.xml"),
     ("동양일보(전체)", "https://www.dynews.co.kr/rss/allArticle.xml"),
-    ("중부매일(전체)", "https://www.jbnews.co.kr/rss/allArticle.xml"),
+    ("중부매일(전체)", "https://www.jbnews.com/rss/allArticle.xml"),
 ]
 
 # 6. 1차 정밀 규칙 필터
@@ -98,9 +99,12 @@ INDUSTRIAL_SIGNAL_REGEX = re.compile(
     r"중대재해|산업재해|산재\s*사망"
 )
 
+# 시트 메모에 기록된 후속 기사 ID(#12자리 hex) 추출용
+MEMO_ID_REGEX = re.compile(r"#([a-f0-9]{12})")
+
 KST = timezone(timedelta(hours=9))
 HTTP_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; PersonalFireMonitor/2.4)"
+    "User-Agent": "Mozilla/5.0 (compatible; PersonalFireMonitor/2.5)"
 }
 
 SYSTEM_INSTRUCTION = """당신은 10년 경력의 한국 재물·배상책임 손해사정사 실무 보좌 AI입니다.
@@ -113,9 +117,9 @@ SYSTEM_INSTRUCTION = """당신은 10년 경력의 한국 재물·배상책임 �
 - 단순 쓰레기·들불·단독 소형 차량 화재·담배꽁초·건물 피해 없는 단순 임야 산불
 - 단순 교통사고, 개인 등산·레저 사고 등 공사현장·사업장 산재와 무관한 사고
 
-[2. 사건 중복 병합 판정]
-- [최근 48시간 등록 목록]과 같은 장소·같은 시설/현장의 동일 사건이라면 duplicate_of_id에 해당 기존 ID를 정확히 적으세요.
-- 동일 사건이라도 '완진/초진 전환, 피해액 발표, 사상자 수 확정, 대응 단계 격상, 인접 연소·원청 시공사 확인' 등 유의미한 새 정보가 있다면 has_meaningful_update=true로 두고 update_note에 새 정보만 한 줄로 요약하세요. 단순 중복 보도면 has_meaningful_update=false로 두세요.
+[2. 사건 중복 병합 판정 — 엄격 적용]
+- [최근 48시간 등록 목록]과 같은 시·군·구의 같은 시설군·현장·피해 규모의 동일 사건이라면, 언론사별 표기나 상호명 유무가 다르더라도(예: '모텔' vs 'OO호텔', '양주시' vs '양주시 남면', '아스콘 공장' vs '제조공장') 반드시 duplicate_of_id에 해당 기존 ID를 정확히 적으세요.
+- 동일 사건이라도 '완진/초진 전환, 피해액 발표, 사상자 수 확정, 대응 단계 격상, 인접 연소·원청 시공사 확인' 등 유의미한 새 정보가 있다면 has_meaningful_update=true로 두고 update_note에 새 정보만 한 줄로 요약하세요. 기존 메모에 이미 있는 내용과 대동소이한 단순 중복 보도면 has_meaningful_update=false로 두세요.
 
 [3. 영업 우선순위 등급 (grade) — 초동 기사 누락 방지 원칙]
 - incident_type은 "화재" 또는 "산재" 중 하나로 분류하세요.
@@ -259,6 +263,11 @@ def load_sheet_state(ws, now_kst):
         if row[4].strip():
             existing_urls.add(row[4].strip())
 
+        # 메모(I열)에 기록된 후속 기사 ID(#xxxxxxxxxxxx)도 중복 차단 목록에 적재
+        memo_text = row[8].strip()
+        for merged_id in MEMO_ID_REGEX.findall(memo_text):
+            existing_ids.add(merged_id)
+
         try:
             row_dt = datetime.strptime(row[1].strip(), "%Y-%m-%d %H:%M:%S").replace(tzinfo=KST)
         except ValueError:
@@ -272,7 +281,7 @@ def load_sheet_state(ws, now_kst):
                 "keyword": row[2].strip(),
                 "title": row[3].strip(),
                 "region": row[5].strip(),
-                "memo": row[8].strip(),
+                "memo": memo_text,
             })
 
     return existing_ids, existing_urls, recent_incidents
@@ -377,7 +386,7 @@ def analyze_article_with_gemini(client, article, recent_incidents, now_kst_str, 
     pub_kst_str = article["pub_utc"].astimezone(KST).strftime("%Y-%m-%d %H:%M:%S")
     if recent_incidents:
         lines = []
-        for inc in recent_incidents[-25:]:
+        for inc in recent_incidents[-MAX_RECENT_COMPARE:]:
             lines.append(
                 f"- ID:{inc['id']} | 시각:{inc['time']} | 지역:{inc['region'] or '미상'} "
                 f"| 제목:{inc['title']} | 메모:{inc['memo'][:120]}"
@@ -507,14 +516,14 @@ def process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc
             has_update = bool(result.get("has_meaningful_update"))
             update_note = str(result.get("update_note", "")).strip()
 
-            # 후속 업데이트는 시트 메모(I열)에만 기록하고 텔레그램 푸시는 발송하지 않음
-            if has_update and update_note and target.get("row_num") and (art["item_id"] not in target["memo"]):
-                new_memo = f"{target['memo']}\n[후속 {kst_hhmm}] {update_note}".strip()
+            # 후속 업데이트는 시트 메모(I열)에만 #기사ID와 함께 기록 (텔레그램 푸시 안 함)
+            if has_update and update_note and target.get("row_num") and (f"#{art['item_id']}" not in target["memo"]):
+                new_memo = f"{target['memo']}\n[후속 {kst_hhmm} #{art['item_id']}] {update_note}".strip()
                 ws.update_cell(target["row_num"], 9, new_memo)
                 target["memo"] = new_memo
 
                 new_region = str(result.get("region", "")).strip()
-                if new_region and not target["region"]:
+                if new_region and (not target["region"] or target["region"] == "지역 미상"):
                     ws.update_cell(target["row_num"], 6, new_region)
                     target["region"] = new_region
 
@@ -527,7 +536,7 @@ def process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc
                 print(f"[중복 기사 스킵] {dup_id}와 동일 사건 | {art['title']}")
             continue
 
-        region = str(result.get("region", "")).strip()
+        region = str(result.get("region", "")).strip() or "지역 미상"
         facility = str(result.get("facility_type", "")).strip() or art["keyword"]
         damage = str(result.get("estimated_damage", "")).strip() or "미상"
         liability = str(result.get("liability_issue", "")).strip() or "없음"
@@ -576,7 +585,7 @@ def process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc
 
             msg = (
                 f"{badge} · {facility}]\n\n"
-                f"📍 지역: {region or '기사 본문 확인 필요'}\n"
+                f"📍 지역: {region}\n"
                 f"💥 피해·규모: {damage} ({status})\n"
                 f"⚖️ 배상·쟁점: {liability}\n"
                 f"📝 요약: {summary}\n"
