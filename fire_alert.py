@@ -1,4 +1,4 @@
-# === [v2.6 카카오보강·오탐차단·후속무음] Kakao F/H열 자동보강 + URL중복차단 + 해외/의료필터 ===
+# === [v2.7 주소연쇄보강·최초후속구분] 카카오+네이버 연쇄 주소보강 + 지역일치검증 + 최초/후속 표식 ===
 import calendar
 import email.utils
 import hashlib
@@ -16,7 +16,7 @@ import requests
 from google import genai
 from google.genai import types
 
-VERSION_TAG = "v2.6 카카오보강·오탐차단·후속무음"
+VERSION_TAG = "v2.7 주소연쇄보강·최초후속구분"
 
 # 1. 보안 금고(Secrets)에서 설정값 불러오기
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
@@ -25,6 +25,8 @@ GCP_SA_JSON = os.environ.get("GCP_SA_JSON", "").strip()
 SHEET_ID = os.environ.get("SHEET_ID", "").strip()
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 KAKAO_REST_API_KEY = os.environ.get("KAKAO_REST_API_KEY", "").strip()
+NAVER_CLIENT_ID = os.environ.get("NAVER_CLIENT_ID", "").strip()
+NAVER_CLIENT_SECRET = os.environ.get("NAVER_CLIENT_SECRET", "").strip()
 ENABLE_FIRE_AGENCY_API = False  # GitHub Actions 해외 러너 타임아웃 방지용 기본 비활성화
 
 # 2. Gemini 모델 폴백 체인 (무료 한도·과부하 시 다음 모델로 자동 전환)
@@ -101,9 +103,20 @@ INDUSTRIAL_SIGNAL_REGEX = re.compile(
     r"중대재해|산업재해|산재\s*사망"
 )
 
+# 상호·건물 단서 없이 일반 업종명만 들어온 경우 오매칭 차단용
+GENERIC_PLACE_WORDS = {
+    "공장", "창고", "물류창고", "물류센터", "상가", "건물", "주택", "단독주택",
+    "다가구주택", "아파트", "빌라", "원룸", "식당", "음식점", "점포", "시장",
+    "모텔", "호텔", "숙박시설", "축사", "돈사", "계사", "우사", "비닐하우스",
+    "공사장", "공사현장", "건설현장", "작업장", "복합건물", "특수시설", "기타", "화재", "산재",
+}
+
+PRECISE_ADDR_REGEX = re.compile(r"(?:로|길)\s*\d+|(?:동|리|가)\s*\d+(?:-\d+)?")
+ADMIN_TOKEN_REGEX = re.compile(r"([가-힣]{2,}(?:시|군|구))")
 MEMO_ID_REGEX = re.compile(r"#([a-f0-9]{12})")
+
 KST = timezone(timedelta(hours=9))
-HTTP_HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; PersonalFireMonitor/2.6)"}
+HTTP_HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; PersonalFireMonitor/2.7)"}
 
 SYSTEM_INSTRUCTION = """당신은 10년 경력의 한국 재물·배상책임 손해사정사 실무 보좌 AI입니다.
 입력된 [신규 기사]와 [최근 48시간 시트에 등록된 사건 목록]을 정밀하게 추론하여 아래 항목을 판별하세요.
@@ -116,7 +129,11 @@ SYSTEM_INSTRUCTION = """당신은 10년 경력의 한국 재물·배상책임 �
 - 동일 시·군·구의 같은 시설군·현장·피해 규모 사건이면 duplicate_of_id에 기존 ID를 적으세요.
 - 유의미한 새 정보가 있으면 has_meaningful_update=true, update_note에 새 정보만 한 줄 요약하세요.
 
-[3. 영업 우선순위 등급 (grade)]
+[3. 주소·상호 단서(place_query) 추출 원칙 — 매우 중요]
+- 기사에 특정 상호명, 공장명, 건물명, 아파트명, 산업단지명, 도로명(OO로/OO길), 지번이 언급된 경우에만 place_query에 정확히 적으세요.
+- 기사에서 상호·건물명·도로명 단서가 전혀 없고 단순히 "OO시 공장 화재"처럼 일반 업종만 나온 경우에는 place_query를 반드시 빈 문자열("")로 두세요.
+
+[4. 영업 우선순위 등급 (grade)]
 - incident_type: "화재" 또는 "산재"
 - "S": 대형 화재(대응 1단계 이상, 전소/반소, 5천만 원 이상, 인접 연소) 또는 공사현장 사망·중대재해·다수 사상·대형 붕괴
 - "A": 중소형 공장·상가·식당·창고·축사·숙박시설 화재(초동 미상 포함) 또는 공사현장 중상·배상/근재 검토 대상
@@ -132,8 +149,8 @@ SYSTEM_INSTRUCTION = """당신은 10년 경력의 한국 재물·배상책임 �
   "has_meaningful_update": true 또는 false,
   "update_note": "중복 사건에 덧붙일 새 핵심 정보 (없으면 빈 문자열)",
   "grade": "S" 또는 "A" 또는 "B" 또는 "C",
-  "region": "시·도 시·군·구 읍·면·동·현장명 (모르면 빈 문자열)",
-  "place_query": "카카오 지도 검색용 상호·현장명 또는 지역+업종 (없으면 빈 문자열)",
+  "region": "시·도 시·군·구 읍·면·동·도로명 (모르면 빈 문자열)",
+  "place_query": "특정 상호·공장명·건물명·산단명·도로명 (일반 업종만 있으면 반드시 빈 문자열)",
   "facility_type": "공장/물류창고/상가/축사/주택/복합건물/공사현장/특수시설/기타 중 하나",
   "estimated_damage": "추정 피해액, 소실 규모 또는 사상자 규모 (모르면 미상)",
   "liability_issue": "인접 연소·원청/하청 배상책임·근재/중대재해 쟁점 (없으면 없음)",
@@ -184,51 +201,144 @@ def send_telegram(message, silent=False):
     res.raise_for_status()
 
 
-def enrich_with_kakao_local(region, place_query, facility, title):
-    """카카오 로컬 키워드 검색으로 상세주소(F열)와 연락처(H열)를 보강한다."""
-    if not KAKAO_REST_API_KEY:
-        return region, ""
-
-    queries = []
-    q_primary = " ".join(part for part in [region, place_query] if part and part != "지역 미상").strip()
-    if q_primary:
-        queries.append(q_primary)
-    if place_query and place_query not in queries:
-        queries.append(place_query)
-
-    headers = {"Authorization": f"KakaoAK {KAKAO_REST_API_KEY}"}
-    for q in queries[:2]:
-        try:
-            resp = requests.get(
-                "https://dapi.kakao.com/v2/local/search/keyword.json",
-                headers=headers,
-                params={"query": q, "size": 3},
-                timeout=8,
-            )
-            if resp.status_code != 200:
-                continue
-            docs = resp.json().get("documents") or []
-            if not docs:
-                continue
-            top = docs[0]
-            place_name = (top.get("place_name") or "").strip()
-            road_addr = (top.get("road_address_name") or "").strip()
-            lot_addr = (top.get("address_name") or "").strip()
-            phone = (top.get("phone") or "").strip()
-
-            best_addr = road_addr or lot_addr or region
-            enriched_region = f"{best_addr} ({place_name})" if (place_name and place_name not in best_addr) else best_addr
-            return enriched_region or region, phone
-        except Exception:
-            continue
-
-    return region, ""
-
-
 def clean_html(raw_text):
     text = html.unescape(raw_text or "")
     text = re.sub(r"<[^>]+>", " ", text)
     return re.sub(r"\s+", " ", text).strip()
+
+
+def is_precise_address(addr):
+    return bool(PRECISE_ADDR_REGEX.search(addr or ""))
+
+
+def is_specific_place_query(place_query):
+    q = (place_query or "").strip()
+    if len(q) < 2 or q in GENERIC_PLACE_WORDS:
+        return False
+    return True
+
+
+def region_matches(raw_region, candidate_addr):
+    """검색된 주소가 기사 속 시·군·구와 일치하는지 검증해 타지역 오매칭을 차단"""
+    if not candidate_addr:
+        return False
+    if not raw_region or raw_region == "지역 미상":
+        return True
+    admin_tokens = ADMIN_TOKEN_REGEX.findall(raw_region)
+    if admin_tokens:
+        for tok in admin_tokens:
+            stem = tok[:-1] if len(tok) >= 3 else tok
+            if stem and stem in candidate_addr:
+                return True
+        return False
+    first_tok = raw_region.split()[0]
+    return first_tok[:2] in candidate_addr
+
+
+def search_kakao_local(query, raw_region):
+    if not KAKAO_REST_API_KEY or not query:
+        return "", "", ""
+    headers = {"Authorization": f"KakaoAK {KAKAO_REST_API_KEY}"}
+    try:
+        resp = requests.get(
+            "https://dapi.kakao.com/v2/local/search/keyword.json",
+            headers=headers,
+            params={"query": query, "size": 5},
+            timeout=8,
+        )
+        if resp.status_code != 200:
+            return "", "", ""
+        for doc in (resp.json().get("documents") or []):
+            road_addr = (doc.get("road_address_name") or "").strip()
+            lot_addr = (doc.get("address_name") or "").strip()
+            best_addr = road_addr or lot_addr
+            if not region_matches(raw_region, best_addr):
+                continue
+            place_name = (doc.get("place_name") or "").strip()
+            phone = (doc.get("phone") or "").strip()
+            return best_addr, place_name, phone
+    except Exception as e:
+        print(f"[카카오 로컬 오류] {query}: {e}")
+    return "", "", ""
+
+
+def search_naver_local(query, raw_region):
+    if not (NAVER_CLIENT_ID and NAVER_CLIENT_SECRET) or not query:
+        return "", "", ""
+    headers = {
+        "X-Naver-Client-Id": NAVER_CLIENT_ID,
+        "X-Naver-Client-Secret": NAVER_CLIENT_SECRET,
+    }
+    try:
+        resp = requests.get(
+            "https://openapi.naver.com/v1/search/local.json",
+            headers=headers,
+            params={"query": query, "display": 5, "sort": "random"},
+            timeout=8,
+        )
+        if resp.status_code != 200:
+            return "", "", ""
+        for item in (resp.json().get("items") or []):
+            road_addr = (item.get("roadAddress") or "").strip()
+            lot_addr = (item.get("address") or "").strip()
+            best_addr = road_addr or lot_addr
+            if not region_matches(raw_region, best_addr):
+                continue
+            place_name = clean_html(item.get("title") or "")
+            phone = (item.get("telephone") or "").strip()
+            return best_addr, place_name, phone
+    except Exception as e:
+        print(f"[네이버 지역검색 오류] {query}: {e}")
+    return "", "", ""
+
+
+def enrich_address_chain(raw_region, place_query):
+    """
+    1단계: 카카오 로컬 -> 2단계: 네이버 지역 검색 연쇄 보강
+    반환값: (보강된 주소/상호, 연락처, 명확한 주소 확정 여부)
+    """
+    clean_region = (raw_region or "").strip()
+    if not clean_region:
+        clean_region = "지역 미상"
+
+    # 기사 자체에 이미 도로명/지번이 있고 특정 상호가 없으면 그대로 유지
+    if not is_specific_place_query(place_query):
+        return clean_region, "", is_precise_address(clean_region)
+
+    queries = []
+    if clean_region != "지역 미상":
+        queries.append(f"{clean_region} {place_query}".strip())
+    queries.append(place_query.strip())
+
+    best_addr, best_name, best_phone = "", "", ""
+
+    # 1차: 카카오 로컬 조회
+    for q in queries:
+        k_addr, k_name, k_phone = search_kakao_local(q, clean_region)
+        if k_addr:
+            best_addr, best_name, best_phone = k_addr, k_name, k_phone
+            break
+
+    # 2차: 카카오에서 상세주소나 연락처가 부족하면 네이버 지역 검색 연쇄 보강
+    if (not is_precise_address(best_addr)) or (not best_phone):
+        for q in queries:
+            n_addr, n_name, n_phone = search_naver_local(q, clean_region)
+            if not n_addr and not n_phone:
+                continue
+            if (not is_precise_address(best_addr)) and n_addr:
+                best_addr = n_addr
+                if not best_name and n_name:
+                    best_name = n_name
+            if (not best_phone) and n_phone:
+                best_phone = n_phone
+            if is_precise_address(best_addr) and best_phone:
+                break
+
+    if best_addr:
+        final_region = f"{best_addr} ({best_name})" if (best_name and best_name not in best_addr) else best_addr
+        return final_region, best_phone, is_precise_address(best_addr)
+
+    return clean_region, best_phone, is_precise_address(clean_region)
 
 
 def normalize_title(title):
@@ -412,7 +522,7 @@ def analyze_article_with_gemini(client, article, recent_incidents, now_kst_str, 
         f"- 발행시각: {pub_kst_str}\n"
         f"- 제목: {article['title']}\n"
         f"- 본문요약: {article['summary'][:600]}\n\n"
-        "위 기사를 판별하고 중복 병합 여부, 카카오 검색용 상호·현장명(place_query), 등급(S/A/B/C)을 JSON으로 답하세요."
+        "위 기사를 판별하고 중복 병합 여부, 특정 상호·건물명(place_query), 등급(S/A/B/C)을 JSON으로 답하세요."
     )
 
     last_err = None
@@ -438,6 +548,16 @@ def extract_appended_row_num(append_resp):
         return int(m.group(1)) if m else None
     except Exception:
         return None
+
+
+def mark_keyword_followup(keyword_text):
+    if "후속" in keyword_text:
+        return keyword_text
+    if "·최초]" in keyword_text:
+        return keyword_text.replace("·최초]", "·최초+후속]")
+    if "]" in keyword_text:
+        return keyword_text.replace("]", "·후속]", 1)
+    return f"[후속] {keyword_text}"
 
 
 def process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc):
@@ -484,6 +604,7 @@ def process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc
     merged_updated = 0
     merged_skipped = 0
     ai_blocked = 0
+    addr_enriched_count = 0
 
     for idx, art in enumerate(candidates[:MAX_AI_CALLS_PER_RUN]):
         if len(exhausted_models) >= len(GEMINI_MODEL_CHAIN):
@@ -513,25 +634,39 @@ def process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc
         place_query = str(result.get("place_query", "")).strip()
         facility = str(result.get("facility_type", "")).strip() or art["keyword"]
 
+        # (A) 기존 사건 후속 병합
         dup_id = str(result.get("duplicate_of_id", "")).strip()
         if dup_id and dup_id in recent_map:
             target = recent_map[dup_id]
             has_update = bool(result.get("has_meaningful_update"))
             update_note = str(result.get("update_note", "")).strip()
 
+            # 후속 기사에서 주소·연락처 보강 시도 (기존 F열이 미확정이거나 H열이 비어 있을 때)
+            new_raw_region = str(result.get("region", "")).strip() or target["region"]
+            if target.get("row_num") and (not is_precise_address(target["region"]) or not target.get("phone")):
+                enriched_region, enriched_phone, precise = enrich_address_chain(new_raw_region, place_query)
+                if enriched_region and (
+                    (precise and not is_precise_address(target["region"]))
+                    or (not target["region"] or target["region"] == "지역 미상")
+                    or (len(enriched_region) > len(target["region"]) and region_matches(target["region"], enriched_region))
+                ):
+                    ws.update_cell(target["row_num"], 6, enriched_region)
+                    target["region"] = enriched_region
+                    addr_enriched_count += 1
+                    print(f"[후속 주소 보강] {dup_id} -> {enriched_region}")
+                if enriched_phone and not target.get("phone"):
+                    ws.update_cell(target["row_num"], 8, enriched_phone)
+                    target["phone"] = enriched_phone
+
             if has_update and update_note and target.get("row_num") and (f"#{art['item_id']}" not in target["memo"]):
                 new_memo = f"{target['memo']}\n[후속 {kst_hhmm} #{art['item_id']}] {update_note}".strip()
                 ws.update_cell(target["row_num"], 9, new_memo)
                 target["memo"] = new_memo
 
-                new_region = str(result.get("region", "")).strip()
-                if new_region and (not target["region"] or target["region"] == "지역 미상" or len(new_region) > len(target["region"])):
-                    enriched_region, enriched_phone = enrich_with_kakao_local(new_region, place_query, facility, art["title"])
-                    ws.update_cell(target["row_num"], 6, enriched_region)
-                    target["region"] = enriched_region
-                    if enriched_phone and not target.get("phone"):
-                        ws.update_cell(target["row_num"], 8, enriched_phone)
-                        target["phone"] = enriched_phone
+                new_kw = mark_keyword_followup(target["keyword"])
+                if new_kw != target["keyword"]:
+                    ws.update_cell(target["row_num"], 3, new_kw)
+                    target["keyword"] = new_kw
 
                 existing_urls.add(art["link"])
                 existing_ids.add(art["item_id"])
@@ -542,17 +677,21 @@ def process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc
                 merged_skipped += 1
             continue
 
+        # (B) 신규 사건 등록 + 카카오·네이버 연쇄 주소 보강
         raw_region = str(result.get("region", "")).strip() or "지역 미상"
-        region, phone = enrich_with_kakao_local(raw_region, place_query, facility, art["title"])
+        region, phone, precise = enrich_address_chain(raw_region, place_query)
+        if precise:
+            addr_enriched_count += 1
+
         damage = str(result.get("estimated_damage", "")).strip() or "미상"
         liability = str(result.get("liability_issue", "")).strip() or "없음"
         status = str(result.get("status", "")).strip() or "미상"
         summary = str(result.get("summary", "")).strip() or reason
 
         type_tag = "·산재" if incident_type == "산재" else ""
-        display_keyword = f"[{grade}급{type_tag}] {facility}"
+        display_keyword = f"[{grade}급{type_tag}·최초] {facility}"
         display_title = f"[{grade}급{type_tag}] {art['title']}"
-        memo = f"유형:{incident_type} | 상태:{status} | 피해:{damage} | 배상·쟁점:{liability} | {summary}"
+        memo = f"[최초] 유형:{incident_type} | 상태:{status} | 피해:{damage} | 배상·쟁점:{liability} | {summary}"
 
         new_row = [
             art["item_id"],
@@ -590,11 +729,15 @@ def process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc
                 if incident_type == "산재"
                 else {"S": "🚨 [S급 긴급", "A": "🔥 [A급 화재", "B": "📋 [B급 참고"}[grade]
             )
+            addr_tag = " (주소확정)" if precise else ""
             phone_line = f"📞 추정 연락처: {phone}\n" if phone else ""
+            map_q = urllib.parse.quote(region)
+            map_line = f"🗺️ 네이버지도: https://map.naver.com/p/search/{map_q}\n" if region != "지역 미상" else ""
             msg = (
                 f"{badge} · {facility}]\n\n"
-                f"📍 지역/주소: {region}\n"
+                f"📍 지역/주소{addr_tag}: {region}\n"
                 f"{phone_line}"
+                f"{map_line}"
                 f"💥 피해·규모: {damage} ({status})\n"
                 f"⚖️ 배상·쟁점: {liability}\n"
                 f"📝 요약: {summary}\n"
@@ -606,7 +749,7 @@ def process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc
 
     print(
         f"[{VERSION_TAG} 완료] 신규 {added_count}건 | 시트병합 {merged_updated}건 "
-        f"| 중복스킵 {merged_skipped}건 | AI차단 {ai_blocked}건"
+        f"| 주소보강 {addr_enriched_count}건 | 중복스킵 {merged_skipped}건 | AI차단 {ai_blocked}건"
     )
 
 
