@@ -1,4 +1,4 @@
-# === [v2.7 주소연쇄보강·최초후속구분] 카카오+네이버 연쇄 주소보강 + 지역일치검증 + 최초/후속 표식 ===
+# === [v2.9 수도권B급무음·주소확정통보·7일자동정리] 카카오+네이버 연쇄보강 + 주소확정 1회통보 + 7일경과 미수임 자동삭제 + 수도권 B급 무음알림 ===
 import calendar
 import email.utils
 import hashlib
@@ -16,7 +16,7 @@ import requests
 from google import genai
 from google.genai import types
 
-VERSION_TAG = "v2.7 주소연쇄보강·최초후속구분"
+VERSION_TAG = "v2.9 수도권B급무음·주소확정통보·7일자동정리"
 
 # 1. 보안 금고(Secrets)에서 설정값 불러오기
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
@@ -35,13 +35,26 @@ GEMINI_MODEL_CHAIN = [
     ("gemini-3.5-flash-lite", None),
 ]
 
-# 3. 수집 범위 및 알림 분리 설정
+# 3. 수집 범위, 알림 분리 및 7일 자동정리 설정
 TIME_WINDOW_MINUTES = 180         # 최근 3시간 탐색
 RECENT_INCIDENT_HOURS = 48        # 최근 48시간 시트 기록과 대조해 사건 중복 병합
 MAX_RECENT_COMPARE = 60           # AI 중복 대조 시 전달할 최근 사건 최대 수
 MAX_AI_CALLS_PER_RUN = 20         # 1회 실행 최대 AI 분석 수
 AI_CALL_DELAY_SECONDS = 3.0       # 분당 호출 제한(RPM) 보호용 간격(초)
-SEND_TELEGRAM_FOR_B = False       # B급은 시트에만 적재 (즉시 푸시는 S/A급 신규 건만 발송)
+SEND_TELEGRAM_FOR_B = False       # 전국 B급 전체 알림은 끔
+SEND_TELEGRAM_FOR_B_CAPITAL = True  # 수도권(서울·인천·경기) B급만 무음 알림 켜기
+RETENTION_DAYS = 7                # 발생 후 7일 경과 미수임 건 자동 삭제 기준(일)
+PROTECTED_STATUS_KEYWORDS = ("선임", "수임", "계약", "진행", "보류")
+ADDR_NOTIFIED_TAG = "[주소통보완료]"
+
+# 수도권(서울·인천·경기) 판별 키워드 ('광주'는 광주광역시 오탐 방지를 위해 경기 광주로 명시)
+CAPITAL_REGION_TOKENS = (
+    "서울", "인천", "경기",
+    "수원", "성남", "용인", "고양", "화성", "부천", "남양주", "안산", "평택",
+    "안양", "시흥", "파주", "김포", "의정부", "하남", "광명", "군포", "양주",
+    "오산", "이천", "안성", "구리", "의왕", "포천", "양평", "여주", "동두천",
+    "과천", "가평", "연천", "경기 광주", "경기도 광주",
+)
 
 # 4. 구글 뉴스 RSS 확장 키워드 (화재 + 공사현장 산재)
 GOOGLE_SEARCH_EXCLUDE = "-점검 -예방 -간담회 -훈련 -캠페인 -지도방문 -협약 -베트남 -호찌민 -비대면진료"
@@ -116,7 +129,7 @@ ADMIN_TOKEN_REGEX = re.compile(r"([가-힣]{2,}(?:시|군|구))")
 MEMO_ID_REGEX = re.compile(r"#([a-f0-9]{12})")
 
 KST = timezone(timedelta(hours=9))
-HTTP_HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; PersonalFireMonitor/2.7)"}
+HTTP_HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; PersonalFireMonitor/2.9)"}
 
 SYSTEM_INSTRUCTION = """당신은 10년 경력의 한국 재물·배상책임 손해사정사 실무 보좌 AI입니다.
 입력된 [신규 기사]와 [최근 48시간 시트에 등록된 사건 목록]을 정밀하게 추론하여 아래 항목을 판별하세요.
@@ -137,7 +150,7 @@ SYSTEM_INSTRUCTION = """당신은 10년 경력의 한국 재물·배상책임 �
 - incident_type: "화재" 또는 "산재"
 - "S": 대형 화재(대응 1단계 이상, 전소/반소, 5천만 원 이상, 인접 연소) 또는 공사현장 사망·중대재해·다수 사상·대형 붕괴
 - "A": 중소형 공장·상가·식당·창고·축사·숙박시설 화재(초동 미상 포함) 또는 공사현장 중상·배상/근재 검토 대상
-- "B": 주택·비닐하우스·소규모 점포·경미한 사건 (시트 적재용)
+- "B": 주택·비닐하우스·소규모 점포·경미한 사건 (시트 적재용, 수도권은 무음 알림)
 - "C": 제외
 
 반드시 아래 JSON 형식으로만 응답하세요:
@@ -195,10 +208,31 @@ def send_telegram(message, silent=False):
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
     res = requests.post(
         url,
-        data={"chat_id": CHAT_ID, "text": message, "disable_notification": silent},
+        data={
+            "chat_id": CHAT_ID,
+            "text": message,
+            "disable_notification": silent,
+            "disable_web_page_preview": True,
+        },
         timeout=10,
     )
     res.raise_for_status()
+
+
+def send_confirmed_address_alert(title, confirmed_addr, phone, link, silent=False):
+    """후속 보강으로 상세주소가 새로 확정된 경우 텔레그램 1회 통보"""
+    map_q = urllib.parse.quote(confirmed_addr)
+    phone_line = f"📞 추정 연락처: {phone}\n" if phone else ""
+    msg = (
+        f"📍 [주소 확정 통보]\n\n"
+        f"📌 사건: {title}\n"
+        f"🏠 확정 주소: {confirmed_addr}\n"
+        f"{phone_line}"
+        f"🗺️ 네이버지도: https://map.naver.com/p/search/{map_q}\n"
+        f"🗺️ 카카오맵: https://map.kakao.com/?q={map_q}\n"
+        f"🔗 관련 기사: {link}"
+    )
+    send_telegram(msg, silent=silent)
 
 
 def clean_html(raw_text):
@@ -209,6 +243,11 @@ def clean_html(raw_text):
 
 def is_precise_address(addr):
     return bool(PRECISE_ADDR_REGEX.search(addr or ""))
+
+
+def is_capital_region(region, title=""):
+    text = f"{region or ''} {title or ''}"
+    return any(tok in text for tok in CAPITAL_REGION_TOKENS)
 
 
 def is_specific_place_query(place_query):
@@ -301,7 +340,6 @@ def enrich_address_chain(raw_region, place_query):
     if not clean_region:
         clean_region = "지역 미상"
 
-    # 기사 자체에 이미 도로명/지번이 있고 특정 상호가 없으면 그대로 유지
     if not is_specific_place_query(place_query):
         return clean_region, "", is_precise_address(clean_region)
 
@@ -312,14 +350,12 @@ def enrich_address_chain(raw_region, place_query):
 
     best_addr, best_name, best_phone = "", "", ""
 
-    # 1차: 카카오 로컬 조회
     for q in queries:
         k_addr, k_name, k_phone = search_kakao_local(q, clean_region)
         if k_addr:
             best_addr, best_name, best_phone = k_addr, k_name, k_phone
             break
 
-    # 2차: 카카오에서 상세주소나 연락처가 부족하면 네이버 지역 검색 연쇄 보강
     if (not is_precise_address(best_addr)) or (not best_phone):
         for q in queries:
             n_addr, n_name, n_phone = search_naver_local(q, clean_region)
@@ -375,6 +411,16 @@ def parse_entry_pub_utc(entry, default_tz=timezone.utc):
     return None
 
 
+def parse_sheet_dt_kst(dt_str):
+    s = (dt_str or "").strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(s, fmt).replace(tzinfo=KST)
+        except ValueError:
+            continue
+    return None
+
+
 def fetch_rss_entries(url):
     res = requests.get(url, headers=HTTP_HEADERS, timeout=12)
     res.raise_for_status()
@@ -402,9 +448,8 @@ def load_sheet_state(ws, now_kst):
         for merged_id in MEMO_ID_REGEX.findall(memo_text):
             existing_ids.add(merged_id)
 
-        try:
-            row_dt = datetime.strptime(row[1].strip(), "%Y-%m-%d %H:%M:%S").replace(tzinfo=KST)
-        except ValueError:
+        row_dt = parse_sheet_dt_kst(row[1])
+        if not row_dt:
             continue
 
         if row_dt >= cutoff_kst:
@@ -593,7 +638,7 @@ def process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc
 
     print(f"[1차 필터 완료] 원시 {len(raw_articles)}건 -> AI 분석 후보 {len(candidates)}건 (규칙 차단 {rule_blocked}건)")
     if not candidates:
-        print(f"[{VERSION_TAG} 완료] 신규 0건")
+        print(f"[{VERSION_TAG} 수집 완료] 신규 0건")
         return
 
     client = genai.Client(api_key=GEMINI_API_KEY)
@@ -605,6 +650,7 @@ def process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc
     merged_skipped = 0
     ai_blocked = 0
     addr_enriched_count = 0
+    addr_notified_count = 0
 
     for idx, art in enumerate(candidates[:MAX_AI_CALLS_PER_RUN]):
         if len(exhausted_models) >= len(GEMINI_MODEL_CHAIN):
@@ -634,47 +680,73 @@ def process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc
         place_query = str(result.get("place_query", "")).strip()
         facility = str(result.get("facility_type", "")).strip() or art["keyword"]
 
-        # (A) 기존 사건 후속 병합
+        # (A) 기존 사건 후속 병합 + 주소 확정 시 텔레그램 1회 통보
         dup_id = str(result.get("duplicate_of_id", "")).strip()
         if dup_id and dup_id in recent_map:
             target = recent_map[dup_id]
             has_update = bool(result.get("has_meaningful_update"))
             update_note = str(result.get("update_note", "")).strip()
 
-            # 후속 기사에서 주소·연락처 보강 시도 (기존 F열이 미확정이거나 H열이 비어 있을 때)
-            new_raw_region = str(result.get("region", "")).strip() or target["region"]
-            if target.get("row_num") and (not is_precise_address(target["region"]) or not target.get("phone")):
+            old_region = target["region"]
+            old_was_precise = is_precise_address(old_region)
+            newly_confirmed_addr = False
+
+            new_raw_region = str(result.get("region", "")).strip() or old_region
+            if target.get("row_num") and (not old_was_precise or not target.get("phone")):
                 enriched_region, enriched_phone, precise = enrich_address_chain(new_raw_region, place_query)
                 if enriched_region and (
-                    (precise and not is_precise_address(target["region"]))
-                    or (not target["region"] or target["region"] == "지역 미상")
-                    or (len(enriched_region) > len(target["region"]) and region_matches(target["region"], enriched_region))
+                    (precise and not old_was_precise)
+                    or (not old_region or old_region == "지역 미상")
+                    or (len(enriched_region) > len(old_region) and region_matches(old_region, enriched_region))
                 ):
                     ws.update_cell(target["row_num"], 6, enriched_region)
                     target["region"] = enriched_region
                     addr_enriched_count += 1
                     print(f"[후속 주소 보강] {dup_id} -> {enriched_region}")
+                    if precise and not old_was_precise:
+                        newly_confirmed_addr = True
                 if enriched_phone and not target.get("phone"):
                     ws.update_cell(target["row_num"], 8, enriched_phone)
                     target["phone"] = enriched_phone
 
-            if has_update and update_note and target.get("row_num") and (f"#{art['item_id']}" not in target["memo"]):
-                new_memo = f"{target['memo']}\n[후속 {kst_hhmm} #{art['item_id']}] {update_note}".strip()
-                ws.update_cell(target["row_num"], 9, new_memo)
-                target["memo"] = new_memo
+            memo_changed = False
+            new_memo = target["memo"]
+
+            if has_update and update_note and target.get("row_num") and (f"#{art['item_id']}" not in new_memo):
+                new_memo = f"{new_memo}\n[후속 {kst_hhmm} #{art['item_id']}] {update_note}".strip()
+                memo_changed = True
 
                 new_kw = mark_keyword_followup(target["keyword"])
                 if new_kw != target["keyword"]:
                     ws.update_cell(target["row_num"], 3, new_kw)
                     target["keyword"] = new_kw
 
-                existing_urls.add(art["link"])
-                existing_ids.add(art["item_id"])
                 merged_updated += 1
                 print(f"[사건 병합 업데이트(시트만 반영)] {dup_id} <- {update_note}")
             else:
-                existing_urls.add(art["link"])
                 merged_skipped += 1
+
+            is_sa_target = any(tag in target["title"] for tag in ("[S급", "[A급")) or grade in ("S", "A")
+            is_capital_b_target = (not is_sa_target) and SEND_TELEGRAM_FOR_B_CAPITAL and is_capital_region(target["region"], target["title"])
+            if newly_confirmed_addr and (is_sa_target or is_capital_b_target) and (ADDR_NOTIFIED_TAG not in new_memo) and target.get("row_num"):
+                send_confirmed_address_alert(
+                    target["title"],
+                    target["region"],
+                    target.get("phone", ""),
+                    art["link"],
+                    silent=(not is_sa_target),
+                )
+                new_memo = f"{new_memo} {ADDR_NOTIFIED_TAG}".strip()
+                memo_changed = True
+                addr_notified_count += 1
+                print(f"[주소 확정 통보 발송] {dup_id} -> {target['region']}")
+
+            if memo_changed and target.get("row_num"):
+                ws.update_cell(target["row_num"], 9, new_memo)
+                target["memo"] = new_memo
+
+            existing_urls.add(art["link"])
+            existing_ids.add(art["item_id"])
             continue
 
         # (B) 신규 사건 등록 + 카카오·네이버 연쇄 주소 보강
@@ -692,6 +764,11 @@ def process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc
         display_keyword = f"[{grade}급{type_tag}·최초] {facility}"
         display_title = f"[{grade}급{type_tag}] {art['title']}"
         memo = f"[최초] 유형:{incident_type} | 상태:{status} | 피해:{damage} | 배상·쟁점:{liability} | {summary}"
+
+        is_capital_b = (grade == "B") and SEND_TELEGRAM_FOR_B_CAPITAL and is_capital_region(region, art["title"])
+        will_send_initial = (grade in ("S", "A")) or SEND_TELEGRAM_FOR_B or is_capital_b
+        if precise and will_send_initial:
+            memo = f"{memo} {ADDR_NOTIFIED_TAG}"
 
         new_row = [
             art["item_id"],
@@ -723,21 +800,26 @@ def process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc
         recent_map[art["item_id"]] = new_inc
         added_count += 1
 
-        if grade in ("S", "A") or SEND_TELEGRAM_FOR_B:
+        if will_send_initial:
             badge = (
-                {"S": "🚧 [S급 중대재해", "A": "⚠️ [A급 산재", "B": "📋 [B급 산재"}[grade]
+                {"S": "🚧 [S급 중대재해", "A": "⚠️ [A급 산재", "B": "📋 [B급·수도권 산재"}[grade]
                 if incident_type == "산재"
-                else {"S": "🚨 [S급 긴급", "A": "🔥 [A급 화재", "B": "📋 [B급 참고"}[grade]
+                else {"S": "🚨 [S급 긴급", "A": "🔥 [A급 화재", "B": "📋 [B급·수도권 참고"}[grade]
             )
             addr_tag = " (주소확정)" if precise else ""
             phone_line = f"📞 추정 연락처: {phone}\n" if phone else ""
             map_q = urllib.parse.quote(region)
-            map_line = f"🗺️ 네이버지도: https://map.naver.com/p/search/{map_q}\n" if region != "지역 미상" else ""
+            map_lines = (
+                f"🗺️ 네이버지도: https://map.naver.com/p/search/{map_q}\n"
+                f"🗺️ 카카오맵: https://map.kakao.com/?q={map_q}\n"
+                if region != "지역 미상"
+                else ""
+            )
             msg = (
                 f"{badge} · {facility}]\n\n"
                 f"📍 지역/주소{addr_tag}: {region}\n"
                 f"{phone_line}"
-                f"{map_line}"
+                f"{map_lines}"
                 f"💥 피해·규모: {damage} ({status})\n"
                 f"⚖️ 배상·쟁점: {liability}\n"
                 f"📝 요약: {summary}\n"
@@ -746,11 +828,60 @@ def process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc
                 f"🔗 링크: {art['link']}"
             )
             send_telegram(msg, silent=(grade == "B"))
+            if precise:
+                addr_notified_count += 1
 
     print(
-        f"[{VERSION_TAG} 완료] 신규 {added_count}건 | 시트병합 {merged_updated}건 "
-        f"| 주소보강 {addr_enriched_count}건 | 중복스킵 {merged_skipped}건 | AI차단 {ai_blocked}건"
+        f"[{VERSION_TAG} 수집 완료] 신규 {added_count}건 | 시트병합 {merged_updated}건 "
+        f"| 주소보강 {addr_enriched_count}건 | 주소확정통보 {addr_notified_count}건 "
+        f"| 중복스킵 {merged_skipped}건 | AI차단 {ai_blocked}건"
     )
+
+
+def cleanup_expired_unretained_rows(ws, now_kst):
+    """발생 후 7일 경과한 미수임 건을 역순(Bottom-up)으로 자동 삭제 (선임·진행 건 보호)"""
+    all_rows = ws.get_all_values()
+    cutoff_kst = now_kst - timedelta(days=RETENTION_DAYS)
+    rows_to_delete = []
+    protected_count = 0
+
+    for row_num, raw_row in enumerate(all_rows[1:], start=2):
+        row = raw_row + [""] * max(0, 9 - len(raw_row))
+        item_id = row[0].strip()
+        if not item_id or item_id == "SAMPLE001":
+            continue
+
+        row_dt = parse_sheet_dt_kst(row[1])
+        if not row_dt or row_dt >= cutoff_kst:
+            continue
+
+        sales_status = row[6].strip()
+        if any(kw in sales_status for kw in PROTECTED_STATUS_KEYWORDS):
+            protected_count += 1
+            continue
+
+        rows_to_delete.append(row_num)
+
+    if not rows_to_delete:
+        print(f"[7일 자동정리] 삭제 대상 0건 (7일 경과 보호 유지 {protected_count}건)")
+        return
+
+    # 연속된 행을 구간으로 묶어 아래쪽부터 역순 삭제 (행 밀림 및 API 할당량 초과 방지)
+    ranges = []
+    start_r = prev_r = rows_to_delete[0]
+    for r in rows_to_delete[1:]:
+        if r == prev_r + 1:
+            prev_r = r
+        else:
+            ranges.append((start_r, prev_r))
+            start_r = prev_r = r
+    ranges.append((start_r, prev_r))
+
+    for start_r, end_r in reversed(ranges):
+        ws.delete_rows(start_r, end_r)
+        time.sleep(0.5)
+
+    print(f"[7일 자동정리] 7일 경과 미수임 {len(rows_to_delete)}건 자동 삭제 완료 (선임·진행 보호 {protected_count}건)")
 
 
 def main():
@@ -762,6 +893,7 @@ def main():
 
     existing_ids, existing_urls, recent_incidents = load_sheet_state(ws, now_kst)
     process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc)
+    cleanup_expired_unretained_rows(ws, now_kst)
     if ENABLE_FIRE_AGENCY_API:
         print("[소방청 API] 비활성화 설정 상태")
 
