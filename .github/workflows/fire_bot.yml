@@ -36,3 +36,4 @@ jobs:
           NAVER_CLIENT_SECRET: ${{ secrets.NAVER_CLIENT_SECRET }}
           DATA_GO_KR_KEY: ${{ secrets.DATA_GO_KR_KEY }}
         run: python fire_alert.py
+KAKAO_REST_API_KEY: ${{ secrets.KAKAO_REST_API_KEY }}
