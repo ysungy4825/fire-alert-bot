@@ -1,4 +1,4 @@
-# === [v2.9 수도권B급무음·주소확정통보·7일자동정리] 카카오+네이버 연쇄보강 + 주소확정 1회통보 + 7일경과 미수임 자동삭제 + 수도권 B급 무음알림 ===
+# === [v3.0 수도권RSS·네이버뉴스확장] 공식RSS 16개 + 네이버뉴스API + 주소확정통보 + 7일자동정리 + 수도권B급무음 ===
 import calendar
 import email.utils
 import hashlib
@@ -16,7 +16,7 @@ import requests
 from google import genai
 from google.genai import types
 
-VERSION_TAG = "v2.9 수도권B급무음·주소확정통보·7일자동정리"
+VERSION_TAG = "v3.0 수도권RSS·네이버뉴스확장"
 
 # 1. 보안 금고(Secrets)에서 설정값 불러오기
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
@@ -39,7 +39,7 @@ GEMINI_MODEL_CHAIN = [
 TIME_WINDOW_MINUTES = 180         # 최근 3시간 탐색
 RECENT_INCIDENT_HOURS = 48        # 최근 48시간 시트 기록과 대조해 사건 중복 병합
 MAX_RECENT_COMPARE = 60           # AI 중복 대조 시 전달할 최근 사건 최대 수
-MAX_AI_CALLS_PER_RUN = 20         # 1회 실행 최대 AI 분석 수
+MAX_AI_CALLS_PER_RUN = 25         # 수집량 확장에 맞춰 1회 실행 최대 AI 분석 수 상향 (20 -> 25)
 AI_CALL_DELAY_SECONDS = 3.0       # 분당 호출 제한(RPM) 보호용 간격(초)
 SEND_TELEGRAM_FOR_B = False       # 전국 B급 전체 알림은 끔
 SEND_TELEGRAM_FOR_B_CAPITAL = True  # 수도권(서울·인천·경기) B급만 무음 알림 켜기
@@ -56,7 +56,15 @@ CAPITAL_REGION_TOKENS = (
     "과천", "가평", "연천", "경기 광주", "경기도 광주",
 )
 
-# 4. 구글 뉴스 RSS 확장 키워드 (화재 + 공사현장 산재)
+# 4. 네이버 뉴스 검색 API 키워드 (최신순 직수신)
+NAVER_NEWS_QUERIES = [
+    ("네이버·공장창고", "공장 화재"),
+    ("네이버·상가건물", "상가 화재"),
+    ("네이버·물류축사", "창고 화재"),
+    ("네이버·공사산재", "공사현장 추락 사망"),
+]
+
+# 5. 구글 뉴스 RSS 확장 키워드 (화재 + 수도권 지역지 보완 + 공사현장 산재)
 GOOGLE_SEARCH_EXCLUDE = "-점검 -예방 -간담회 -훈련 -캠페인 -지도방문 -협약 -베트남 -호찌민 -비대면진료"
 GOOGLE_KEYWORD_GROUPS = [
     ("제조·공장", '(공장 OR 제조업체 OR 제조업 OR 산단 OR 공단 OR 작업장) (화재 OR 불 OR 전소 OR 완진) when:1d'),
@@ -65,28 +73,33 @@ GOOGLE_KEYWORD_GROUPS = [
     ("숙박·다중·건물", '(숙박시설 OR 모텔 OR 호텔 OR 사우나 OR 요양원 OR 오피스텔 OR 상가주택 OR 건물) (화재 OR 불) when:1d'),
     ("축사·농업·태양광", '(축사 OR 돈사 OR 계사 OR 우사 OR 양계장 OR 비닐하우스 OR 태양광) (화재 OR 불) when:1d'),
     ("대형·폐기물·대응", '(폐기물 OR 재활용 OR 지식산업센터 OR "대응 1단계" OR "대응 2단계" OR 전소 OR 연소) 화재 when:1d'),
+    ("수도권·지역지보완", '(화재 OR 불 OR 전소 OR 완진) (site:kyeonggi.com OR site:kyeongin.com OR site:incheonilbo.com OR site:joongboo.com) when:1d'),
     ("충청권·지역단신", '(대전 OR 세종 OR 충남 OR 충북 OR 천안 OR 청주 OR 아산 OR 음성 OR 진천 OR 당진 OR 서산) (화재 OR 불) when:1d'),
     ("지역지·뉴스1보완", '(화재 OR 전소 OR 완진) (site:joongdo.co.kr OR site:inews365.com OR site:news1.kr) when:1d'),
     ("공사현장·산재", '("건설현장" OR "공사장" OR "공사현장" OR "중대재해") (추락 OR 끼임 OR 감전 OR 붕괴 OR 매몰 OR 사망 OR 심정지) when:1d'),
 ]
 
-# 5. 국내 주요 통신사·방송사·충청권 지역지 공식 RSS 직수신 목록 (총 12개)
+# 6. 국내 주요 통신사·방송사·수도권·충청권 공식 RSS 직수신 목록 (총 16개)
 DIRECT_RSS_FEEDS = [
     ("연합뉴스(최신)", "https://www.yna.co.kr/rss/news.xml"),
     ("연합뉴스(사회)", "https://www.yna.co.kr/rss/society.xml"),
     ("연합뉴스(전국)", "https://www.yna.co.kr/rss/local.xml"),
+    ("연합뉴스TV(최신)", "https://www.yonhapnewstv.co.kr/browse/feed/"),
     ("뉴시스(속보)", "https://www.newsis.com/RSS/sokbo.xml"),
     ("뉴시스(사회)", "https://www.newsis.com/RSS/society.xml"),
     ("뉴시스(수도권)", "https://www.newsis.com/RSS/met.xml"),
     ("뉴시스(지방)", "https://www.newsis.com/RSS/whol.xml"),
     ("SBS(속보)", "https://news.sbs.co.kr/news/newsflashRssFeed.do"),
+    ("노컷뉴스(전체)", "https://rss.nocutnews.co.kr/news/news.xml"),
+    ("기호일보(수도권)", "https://www.kihoilbo.co.kr/rss/allArticle.xml"),
+    ("인천신문(수도권)", "https://www.incheonnewspaper.com/rss/allArticle.xml"),
     ("대전일보(전체)", "https://www.daejonilbo.com/rss/allArticle.xml"),
     ("충청투데이(전체)", "https://www.cctoday.co.kr/rss/allArticle.xml"),
     ("동양일보(전체)", "https://www.dynews.co.kr/rss/allArticle.xml"),
     ("중부매일(전체)", "https://www.jbnews.com/rss/allArticle.xml"),
 ]
 
-# 6. 1차 정밀 규칙 필터
+# 7. 1차 정밀 규칙 필터
 TITLE_EXCLUDE_WORDS = [
     "점검", "예방", "간담회", "훈련", "캠페인", "지도방문", "정책소통",
     "안전수칙", "준수", "홍보", "교육", "협약", "MOU", "표창",
@@ -129,7 +142,7 @@ ADMIN_TOKEN_REGEX = re.compile(r"([가-힣]{2,}(?:시|군|구))")
 MEMO_ID_REGEX = re.compile(r"#([a-f0-9]{12})")
 
 KST = timezone(timedelta(hours=9))
-HTTP_HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; PersonalFireMonitor/2.9)"}
+HTTP_HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; PersonalFireMonitor/3.0)"}
 
 SYSTEM_INSTRUCTION = """당신은 10년 경력의 한국 재물·배상책임 손해사정사 실무 보좌 AI입니다.
 입력된 [신규 기사]와 [최근 48시간 시트에 등록된 사건 목록]을 정밀하게 추론하여 아래 항목을 판별하세요.
@@ -395,16 +408,23 @@ def passes_rule_filter(title):
     return False, "신호어 없음"
 
 
+def parse_rfc822_utc(raw_date, default_tz=timezone.utc):
+    if not raw_date:
+        return None
+    try:
+        dt = email.utils.parsedate_to_datetime(raw_date)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=default_tz)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
 def parse_entry_pub_utc(entry, default_tz=timezone.utc):
     raw_date = getattr(entry, "published", None) or getattr(entry, "updated", None)
-    if raw_date:
-        try:
-            dt = email.utils.parsedate_to_datetime(raw_date)
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=default_tz)
-            return dt.astimezone(timezone.utc)
-        except Exception:
-            pass
+    dt = parse_rfc822_utc(raw_date, default_tz=default_tz)
+    if dt:
+        return dt
     parsed = getattr(entry, "published_parsed", None) or getattr(entry, "updated_parsed", None)
     if parsed:
         return datetime.fromtimestamp(calendar.timegm(parsed), tz=timezone.utc)
@@ -494,6 +514,59 @@ def collect_direct_press_rss(cutoff_utc):
                 "pub_utc": pub_utc,
             })
     print(f"[언론사 RSS] {ok_feeds}/{len(DIRECT_RSS_FEEDS)}개 정상 수신 / 최근 {TIME_WINDOW_MINUTES}분 전체 {len(collected)}건")
+    return collected
+
+
+def collect_naver_news_api(cutoff_utc):
+    """네이버 뉴스 검색 API(최신순) 수집 — 권한 미활성화 시 안전하게 건너뜀"""
+    if not (NAVER_CLIENT_ID and NAVER_CLIENT_SECRET):
+        return []
+
+    headers = {
+        "X-Naver-Client-Id": NAVER_CLIENT_ID,
+        "X-Naver-Client-Secret": NAVER_CLIENT_SECRET,
+    }
+    collected = []
+    ok_queries = 0
+
+    for label, query in NAVER_NEWS_QUERIES:
+        try:
+            resp = requests.get(
+                "https://openapi.naver.com/v1/search/news.json",
+                headers=headers,
+                params={"query": query, "display": 30, "sort": "date"},
+                timeout=10,
+            )
+            if resp.status_code in (401, 403):
+                print(f"[네이버 뉴스 API 건너뜀] 권한 미활성화(HTTP {resp.status_code}) -> RSS 수집만 진행")
+                return []
+            if resp.status_code != 200:
+                print(f"[네이버 뉴스 API 오류] {label}: HTTP {resp.status_code}")
+                continue
+
+            ok_queries += 1
+            for item in (resp.json().get("items") or []):
+                pub_utc = parse_rfc822_utc(item.get("pubDate"), default_tz=KST)
+                if not pub_utc or pub_utc < cutoff_utc:
+                    continue
+                title = clean_html(item.get("title", ""))
+                link = (item.get("originallink") or item.get("link") or "").strip()
+                if not title or not link:
+                    continue
+                collected.append({
+                    "source": "네이버뉴스API",
+                    "keyword": label,
+                    "title": title,
+                    "summary": clean_html(item.get("description", "")),
+                    "link": link,
+                    "pub_utc": pub_utc,
+                })
+        except Exception as e:
+            print(f"[네이버 뉴스 API 오류] {label}: {e}")
+            continue
+        time.sleep(0.3)
+
+    print(f"[네이버 뉴스 API] {ok_queries}/{len(NAVER_NEWS_QUERIES)}개 조회 / 최근 {TIME_WINDOW_MINUTES}분 원시 기사 {len(collected)}건")
     return collected
 
 
@@ -609,8 +682,14 @@ def process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc
     cutoff_utc = now_utc - timedelta(minutes=TIME_WINDOW_MINUTES)
     now_kst_str = now_utc.astimezone(KST).strftime("%Y-%m-%d %H:%M:%S")
 
-    raw_articles = collect_direct_press_rss(cutoff_utc) + collect_google_rss(cutoff_utc)
-    raw_articles.sort(key=lambda x: (x["source"] == "구글RSS", -x["pub_utc"].timestamp()))
+    raw_articles = (
+        collect_direct_press_rss(cutoff_utc)
+        + collect_naver_news_api(cutoff_utc)
+        + collect_google_rss(cutoff_utc)
+    )
+    # 언론사 직수신 -> 네이버뉴스API -> 구글RSS 순으로 우선 배치
+    priority_map = {"구글RSS": 2, "네이버뉴스API": 1}
+    raw_articles.sort(key=lambda x: (priority_map.get(x["source"], 0), -x["pub_utc"].timestamp()))
 
     candidates = []
     seen_urls = set(existing_urls)
@@ -866,7 +945,6 @@ def cleanup_expired_unretained_rows(ws, now_kst):
         print(f"[7일 자동정리] 삭제 대상 0건 (7일 경과 보호 유지 {protected_count}건)")
         return
 
-    # 연속된 행을 구간으로 묶어 아래쪽부터 역순 삭제 (행 밀림 및 API 할당량 초과 방지)
     ranges = []
     start_r = prev_r = rows_to_delete[0]
     for r in rows_to_delete[1:]:
@@ -891,12 +969,4 @@ def main():
     now_utc = datetime.now(timezone.utc)
     now_kst = now_utc.astimezone(KST)
 
-    existing_ids, existing_urls, recent_incidents = load_sheet_state(ws, now_kst)
-    process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc)
-    cleanup_expired_unretained_rows(ws, now_kst)
-    if ENABLE_FIRE_AGENCY_API:
-        print("[소방청 API] 비활성화 설정 상태")
-
-
-if __name__ == "__main__":
-    main()
+    existing_ids, existing_urls
