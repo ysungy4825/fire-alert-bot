@@ -1,4 +1,4 @@
-# === [v3.0 수도권RSS·네이버뉴스확장] 공식RSS 16개 + 네이버뉴스API + 주소확정통보 + 7일자동정리 + 수도권B급무음 ===
+# === [v3.1 S급상향알림 | v3.0 수도권RSS·네이버뉴스확장] 공식RSS 16개 + 네이버뉴스API + 주소확정통보 + 7일자동정리 + 수도권B급무음 ===
 import calendar
 import email.utils
 import hashlib
@@ -16,7 +16,7 @@ import requests
 from google import genai
 from google.genai import types
 
-VERSION_TAG = "v3.0 수도권RSS·네이버뉴스확장"
+VERSION_TAG = "v3.1 S급상향알림"
 
 # 1. 보안 금고(Secrets)에서 설정값 불러오기
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
@@ -168,6 +168,7 @@ SYSTEM_INSTRUCTION = """당신은 10년 경력의 한국 재물·배상책임 �
 [2. 사건 중복 병합 판정]
 - 동일 시·군·구의 같은 시설군·현장·피해 규모 사건이면 duplicate_of_id에 기존 ID를 적으세요.
 - 유의미한 새 정보가 있으면 has_meaningful_update=true, update_note에 새 정보만 한 줄 요약하세요.
+- 기존 사건의 후속 기사라도 grade는 기존 등급을 따르지 말고, 이 기사로 확인된 최신 피해 규모를 기준으로 [4]에 따라 새로 판정하세요.
 
 [3. 주소·상호 단서(place_query) 추출 원칙 — 매우 중요]
 - 기사에 특정 상호명, 공장명, 건물명, 아파트명, 산업단지명, 도로명(OO로/OO길), 지번이 언급된 경우에만 place_query에 정확히 적으세요.
@@ -260,6 +261,34 @@ def send_confirmed_address_alert(title, confirmed_addr, phone, link, silent=Fals
         f"🔗 관련 기사: {link}"
     )
     send_telegram(msg, silent=silent)
+
+
+def raise_grade_to_s(text):
+    """제목·키워드 맨 앞의 [A급…], [B급…] 표시를 [S급…]으로 바꾼다. 이미 S급이거나 표시가 없으면 그대로 둔다."""
+    return re.sub(r"^\[[AB]급", "[S급", text or "")
+
+
+def send_grade_raised_alert(target, note, damage, article):
+    """작게 보도된 사건이 후속 기사에서 S급으로 커졌을 때 텔레그램 1회 재통보"""
+    region = target["region"]
+    phone_line = f"📞 추정 연락처: {target['phone']}\n" if target.get("phone") else ""
+    map_line = (
+        f"🗺️ 네이버지도: https://map.naver.com/p/search/{urllib.parse.quote(region)}\n"
+        if region and region != "지역 미상"
+        else ""
+    )
+    send_telegram(
+        f"🚨 [S급으로 상향 · 피해 확대]\n\n"
+        f"📌 처음 알림: {target['title']}\n"
+        f"📍 지역/주소: {region or '미상'}\n"
+        f"{phone_line}"
+        f"{map_line}"
+        f"💥 피해·규모: {damage}\n"
+        f"📝 새 내용: {note}\n"
+        f"📰 후속 기사: {article['title']}\n"
+        f"🔗 링크: {article['link']}\n\n"
+        f"※ 두 제목이 서로 다른 화재로 보이면 잘못 묶인 것이니 기사를 확인하세요."
+    )
 
 
 def clean_html(raw_text):
@@ -832,6 +861,7 @@ def process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc
     ai_blocked = 0
     addr_enriched_count = 0
     addr_notified_count = 0
+    grade_raised_count = 0
 
     for idx, art in enumerate(candidates[:MAX_AI_CALLS_PER_RUN]):
         if len(exhausted_models) >= len(GEMINI_MODEL_CHAIN):
@@ -892,6 +922,33 @@ def process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc
 
             memo_changed = False
             new_memo = target["memo"]
+
+            # 후속 기사에서 S급으로 커진 사건은 1회 재통보 (제목이 [S급]으로 바뀌므로 반복되지 않음)
+            raised_title = raise_grade_to_s(target["title"])
+            if grade == "S" and target.get("row_num") and raised_title != target["title"]:
+                damage_now = str(result.get("estimated_damage", "")).strip() or "미상"
+                update_note = update_note or str(result.get("summary", "")).strip() or f"피해 확대: {damage_now}"
+                update_note = re.sub(r"\s+", " ", update_note)
+                try:
+                    send_grade_raised_alert(target, update_note, damage_now, art)
+                except Exception as e:
+                    # 오류 문구에 텔레그램 토큰이 든 주소가 섞일 수 있어 종류만 남긴다. 기사를 기록하지 않아 다음 실행에서 다시 시도한다.
+                    print(f"[S급 상향 통보 실패] {dup_id}: {type(e).__name__} (다음 실행에서 재시도)")
+                    continue
+                ws.update_cell(target["row_num"], 4, raised_title)
+                target["title"] = raised_title
+                raised_kw = raise_grade_to_s(target["keyword"])
+                if raised_kw != target["keyword"]:
+                    ws.update_cell(target["row_num"], 3, raised_kw)
+                    target["keyword"] = raised_kw
+                has_update = True
+                grade_raised_count += 1
+                if newly_confirmed_addr:  # 확정 주소를 이미 함께 알렸으므로 주소 통보는 따로 보내지 않음
+                    newly_confirmed_addr = False
+                    if ADDR_NOTIFIED_TAG not in new_memo:
+                        new_memo = f"{new_memo} {ADDR_NOTIFIED_TAG}".strip()
+                        memo_changed = True
+                print(f"[S급 상향 통보 발송] {dup_id} <- {update_note}")
 
             if has_update and update_note and target.get("row_num") and (f"#{art['item_id']}" not in new_memo):
                 new_memo = f"{new_memo}\n[후속 {kst_hhmm} #{art['item_id']}] {update_note}".strip()
@@ -1014,7 +1071,7 @@ def process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc
 
     print(
         f"[{VERSION_TAG} 수집 완료] 신규 {added_count}건 | 시트병합 {merged_updated}건 "
-        f"| 주소보강 {addr_enriched_count}건 | 주소확정통보 {addr_notified_count}건 "
+        f"| 주소보강 {addr_enriched_count}건 | 주소확정통보 {addr_notified_count}건 | S급상향 {grade_raised_count}건 "
         f"| 중복스킵 {merged_skipped}건 | AI차단 {ai_blocked}건"
     )
 
