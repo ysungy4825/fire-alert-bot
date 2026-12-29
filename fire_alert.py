@@ -1,4 +1,4 @@
-# === [v3.3 영업관리 개선 | v3.2 주소·전화 추가보고 | v3.1 S급상향알림] 공식RSS 16개 + 네이버뉴스API + 구글뉴스 + 7일자동정리(삭제예고) ===
+# === [v3.4 지역신문 확대 | v3.3 영업관리 개선 | v3.2 주소·전화 추가보고 | v3.1 S급상향알림] 재난문자 + 공식RSS + 구글뉴스 + 7일자동정리(삭제예고) ===
 import calendar
 import email.utils
 import hashlib
@@ -8,6 +8,7 @@ import os
 import re
 import time
 import signal
+from concurrent.futures import ThreadPoolExecutor
 import urllib.parse
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
@@ -18,7 +19,7 @@ import requests
 from google import genai
 from google.genai import types
 
-VERSION_TAG = "v3.3 영업관리개선"
+VERSION_TAG = "v3.4 지역신문확대"
 
 # 1. 보안 금고(Secrets)에서 설정값 불러오기
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
@@ -72,30 +73,25 @@ CAPITAL_REGION_TOKENS = (
     "과천", "가평", "연천", "경기 광주", "경기도 광주",
 )
 
-# 4. 네이버 뉴스 검색 API 키워드 (최신순 직수신)
-NAVER_NEWS_QUERIES = [
-    ("네이버·공장창고", "공장 화재"),
-    ("네이버·상가건물", "상가 화재"),
-    ("네이버·물류축사", "창고 화재"),
-    ("네이버·공사산재", "공사현장 추락 사망"),
-]
-
 # 5. 구글 뉴스 RSS 확장 키워드 (화재 + 수도권 지역지 보완 + 공사현장 산재)
 GOOGLE_SEARCH_EXCLUDE = "-점검 -예방 -간담회 -훈련 -캠페인 -지도방문 -협약 -베트남 -호찌민 -비대면진료"
 GOOGLE_KEYWORD_GROUPS = [
-    ("제조·공장", '(공장 OR 제조업체 OR 제조업 OR 산단 OR 공단 OR 작업장) (화재 OR 불 OR 전소 OR 완진) when:1d'),
-    ("물류·창고", '(물류창고 OR 물류센터 OR 저온창고 OR 냉동창고 OR 자재창고 OR 창고) (화재 OR 불 OR 전소) when:1d'),
-    ("상가·시장·식당", '(상가 OR 음식점 OR 식당 OR 전통시장 OR 시장 OR 점포 OR 마트) (화재 OR 불 OR 전소) when:1d'),
-    ("숙박·다중·건물", '(숙박시설 OR 모텔 OR 호텔 OR 사우나 OR 요양원 OR 오피스텔 OR 상가주택 OR 건물) (화재 OR 불) when:1d'),
-    ("축사·농업·태양광", '(축사 OR 돈사 OR 계사 OR 우사 OR 양계장 OR 비닐하우스 OR 태양광) (화재 OR 불) when:1d'),
-    ("대형·폐기물·대응", '(폐기물 OR 재활용 OR 지식산업센터 OR "대응 1단계" OR "대응 2단계" OR 전소 OR 연소) 화재 when:1d'),
-    ("수도권·지역지보완", '(화재 OR 불 OR 전소 OR 완진) (site:kyeonggi.com OR site:kyeongin.com OR site:incheonilbo.com OR site:joongboo.com) when:1d'),
-    ("충청권·지역단신", '(대전 OR 세종 OR 충남 OR 충북 OR 천안 OR 청주 OR 아산 OR 음성 OR 진천 OR 당진 OR 서산) (화재 OR 불) when:1d'),
-    ("지역지·뉴스1보완", '(화재 OR 전소 OR 완진) (site:joongdo.co.kr OR site:inews365.com OR site:news1.kr) when:1d'),
-    ("공사현장·산재", '("건설현장" OR "공사장" OR "공사현장" OR "중대재해") (추락 OR 끼임 OR 감전 OR 붕괴 OR 매몰 OR 사망 OR 심정지) when:1d'),
+    ("제조·공장", '(공장 OR 제조업체 OR 제조업 OR 산단 OR 공단 OR 작업장) (화재 OR 불 OR 전소 OR 완진) when:4h'),
+    ("물류·창고", '(물류창고 OR 물류센터 OR 저온창고 OR 냉동창고 OR 자재창고 OR 창고) (화재 OR 불 OR 전소) when:4h'),
+    ("상가·시장·식당", '(상가 OR 음식점 OR 식당 OR 전통시장 OR 시장 OR 점포 OR 마트) (화재 OR 불 OR 전소) when:4h'),
+    ("숙박·다중·건물", '(숙박시설 OR 모텔 OR 호텔 OR 사우나 OR 요양원 OR 오피스텔 OR 상가주택 OR 건물) (화재 OR 불) when:4h'),
+    ("축사·농업·태양광", '(축사 OR 돈사 OR 계사 OR 우사 OR 양계장 OR 비닐하우스 OR 태양광) (화재 OR 불) when:4h'),
+    ("대형·폐기물·대응", '(폐기물 OR 재활용 OR 지식산업센터 OR "대응 1단계" OR "대응 2단계" OR 전소 OR 연소) 화재 when:4h'),
+    ("경기남부", '(화성 OR 평택 OR 안산 OR 시흥 OR 안성 OR 오산 OR 수원 OR 용인 OR 이천 OR 여주) (화재 OR 불 OR 전소 OR 완진) when:4h'),
+    ("경기북부·김포", '(김포 OR 파주 OR 고양 OR 양주 OR 포천 OR 의정부 OR 남양주 OR 동두천 OR 연천 OR 가평) (화재 OR 불 OR 전소 OR 완진) when:4h'),
+    ("서울·경기중부", '("경기 광주" OR 성남 OR 하남 OR 부천 OR 광명 OR 군포 OR 안양 OR 서울) (화재 OR 불 OR 전소 OR 완진) when:4h'),
+    ("인천", '(인천 OR 남동공단 OR 부평 OR 강화 OR 송도 OR 검단) (화재 OR 불 OR 전소 OR 완진) when:4h'),
+    ("충청권·지역단신", '(대전 OR 세종 OR 충남 OR 충북 OR 천안 OR 청주 OR 아산 OR 음성 OR 진천 OR 당진 OR 서산) (화재 OR 불) when:4h'),
+    ("지역지·뉴스1보완", '(화재 OR 전소 OR 완진) (site:joongdo.co.kr OR site:inews365.com OR site:news1.kr) when:4h'),
+    ("공사현장·산재", '("건설현장" OR "공사장" OR "공사현장" OR "중대재해") (추락 OR 끼임 OR 감전 OR 붕괴 OR 매몰 OR 사망 OR 심정지) when:4h'),
 ]
 
-# 6. 국내 주요 통신사·방송사·수도권·충청권 공식 RSS 직수신 목록 (총 16개)
+# 6. 국내 주요 통신사·방송사·수도권·충청권 공식 RSS 직수신 목록·지역 신문
 DIRECT_RSS_FEEDS = [
     ("연합뉴스(최신)", "https://www.yna.co.kr/rss/news.xml"),
     ("연합뉴스(사회)", "https://www.yna.co.kr/rss/society.xml"),
@@ -104,16 +100,39 @@ DIRECT_RSS_FEEDS = [
     ("뉴시스(속보)", "https://www.newsis.com/RSS/sokbo.xml"),
     ("뉴시스(사회)", "https://www.newsis.com/RSS/society.xml"),
     ("뉴시스(수도권)", "https://www.newsis.com/RSS/met.xml"),
-    ("뉴시스(지방)", "https://www.newsis.com/RSS/whol.xml"),
+    ("뉴시스(지방)", "https://www.newsis.com/RSS/country.xml"),
     ("SBS(속보)", "https://news.sbs.co.kr/news/newsflashRssFeed.do"),
     ("노컷뉴스(전체)", "https://rss.nocutnews.co.kr/news/news.xml"),
-    ("기호일보(수도권)", "https://www.kihoilbo.co.kr/rss/allArticle.xml"),
     ("인천신문(수도권)", "https://www.incheonnewspaper.com/rss/allArticle.xml"),
     ("대전일보(전체)", "https://www.daejonilbo.com/rss/allArticle.xml"),
     ("충청투데이(전체)", "https://www.cctoday.co.kr/rss/allArticle.xml"),
     ("동양일보(전체)", "https://www.dynews.co.kr/rss/allArticle.xml"),
     ("중부매일(전체)", "https://www.jbnews.com/rss/allArticle.xml"),
+    ("인천일보", "https://www.incheonilbo.com/rss/allArticle.xml"),
+    ("중부일보(사회)", "https://www.joongboo.com/rss/gn_rss_S1N4.xml"),
+    ("인천투데이", "https://www.incheontoday.com/rss/allArticle.xml"),
+    ("경인매일", "https://www.kmaeil.com/rss/allArticle.xml"),
+    ("김포신문", "https://www.igimpo.com/rss/allArticle.xml"),
+    ("용인시민신문", "https://www.yongin21.co.kr/rss/allArticle.xml"),
+    ("충청일보", "https://www.ccdailynews.com/rss/allArticle.xml"),
+    ("충청타임즈", "https://www.cctimes.kr/rss/allArticle.xml"),
+    ("굿모닝충청", "https://www.goodmorningcc.com/rss/allArticle.xml"),
+    ("충남일보", "https://www.chungnamilbo.co.kr/rss/allArticle.xml"),
+    ("강원도민일보(사회)", "https://www.kado.net/rss/S1N3.xml"),
+    ("전북도민일보", "https://www.domin.co.kr/rss/allArticle.xml"),
+    ("전라일보", "https://www.jeollailbo.com/rss/allArticle.xml"),
+    ("남도일보", "https://www.namdonews.com/rss/allArticle.xml"),
+    ("전남일보", "https://www.jnilbo.com/rss/allArticle.xml"),
+    ("경북일보", "https://www.kyongbuk.co.kr/rss/gns_allArticle.xml"),
+    ("매일신문", "https://www.imaeil.com/rss/"),
+    ("경남도민일보", "https://www.idomin.com/rss/allArticle.xml"),
+    ("울산매일", "https://www.iusm.co.kr/rss/allArticle.xml"),
+    ("안전신문", "https://www.safetynews.co.kr/rss/allArticle.xml"),
+    ("세이프타임즈", "https://www.safetimes.co.kr/rss/allArticle.xml"),
 ]
+
+# 기사 시각을 9시간 이르게 적어 보내는 신문 (그대로 두면 모든 기사가 오래된 것으로 버려짐)
+NINE_HOURS_EARLY_FEEDS = {"대전일보(전체)"}
 
 # 7. 1차 정밀 규칙 필터
 TITLE_EXCLUDE_WORDS = [
@@ -125,6 +144,7 @@ TITLE_EXCLUDE_WORDS = [
     "징역", "집행유예", "기소", "송치", "선고", "항소", "배상 판결",
     "국정감사", "추모", "주기", "백서", "통계", "전년 대비",
     "지원사업", "무상 보급", "소화기 전달", "의용소방대", "소방안전대책", "경진대회",
+    "기탁", "소화기함", "[날씨]", "건조주의보", "헤즈볼라", "독일",
     "삼성화재", "메리츠화재", "흥국화재",
     "비대면진료", "비만약", "처방", "약국",
     "베트남", "호찌민", "하노이", "다낭", "미국", "중국", "일본", "유럽", "필리핀", "태국", "인도네시아",
@@ -133,6 +153,7 @@ TITLE_EXCLUDE_WORDS = [
 # 제외 단어가 들어 있어도 실제 화재 장소·상황을 뜻하는 말은 먼저 지우고 검사한다 (예: 중국집, 인사동, 약국 화재)
 TITLE_SAFE_REGEX = re.compile(
     r"(?:중국|일본|미국|베트남|필리핀|태국|인도네시아|유럽)(?=집|식|풍|산|인|음식|요리|국적|가옥|쌀국수|마트)|"
+    r"독일(?=식|산|인|마을|차)|"
     r"인사(?=동|망|업|무|찰|불성)|"
     r"교육(?=시설|원|관|센터|연구|청|지원청|장)|"
     r"약국(?=(?:에서|서|에|\s*건물|\s*상가)?\s*(?:화재|불|큰불))|"
@@ -151,7 +172,7 @@ DISASTER_LIST_URL = "https://www.safetydata.go.kr/disaster-data/disasterNotifica
 
 # (?<!문)화재: '문화재', '문화재단' 오탐 차단
 FIRE_SIGNAL_REGEX = re.compile(
-    r"(?<!문)화재|전소|반소|완진|화마|불길|발화|방화|실화|소실|불타|연소\s*확대|"
+    r"(?<!문)화재|(?<!발)(?<!변)전소(?!미|민|연|니|현)|반소|완진|화마|불길|발화|방화|실화|소실|불타|연소\s*확대|"
     r"대응\s*[123]단계|큰불|불나|불났|불\s*(?:나|났|번져|번지|타|탄|꺼)|"
     r"불이\s*(?:나|났|번져|번지)|"
     r"(?:공장|창고|상가|건물|주택|축사|돈사|계사|우사|양계장|시장|식당|음식점|점포|모텔|호텔|아파트|빌라|하우스|작업장|물류|센터|산단|공단|시설|서|에|로|내)\s*불(?:$|[^가-힣])"
@@ -704,6 +725,22 @@ def parse_entry_pub_utc(entry, default_tz=timezone.utc):
     dt = parse_rfc822_utc(raw_date, default_tz=default_tz)
     if dt:
         return dt
+    # "2026-12-29 10:45:00"처럼 시간대 표시가 없는 날짜는 한국 시각으로 읽는다 (예전에는 9시간 늦은 미래로 읽힘)
+    m = re.match(r"\s*(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})(:\d{2})?(?:\.\d+)?\s*$", raw_date or "")
+    if m:
+        try:
+            naive = datetime.strptime(f"{m.group(1)} {m.group(2)}{m.group(3) or ':00'}", "%Y-%m-%d %H:%M:%S")
+            return naive.replace(tzinfo=default_tz).astimezone(timezone.utc)
+        except ValueError:
+            pass
+    # "Tue, 29 12 2026 17:48:59 +0900"처럼 월을 숫자로 적는 곳
+    m = re.search(r"(\d{1,2}) (\d{1,2}) (\d{4}) (\d{2}:\d{2}:\d{2}) \+0900", raw_date or "")
+    if m:
+        try:
+            naive = datetime.strptime(f"{m.group(3)}-{m.group(2)}-{m.group(1)} {m.group(4)}", "%Y-%m-%d %H:%M:%S")
+            return naive.replace(tzinfo=KST).astimezone(timezone.utc)
+        except ValueError:
+            pass
     parsed = getattr(entry, "published_parsed", None) or getattr(entry, "updated_parsed", None)
     if parsed:
         return datetime.fromtimestamp(calendar.timegm(parsed), tz=timezone.utc)
@@ -766,18 +803,38 @@ def load_sheet_state(ws, now_kst):
     return existing_ids, existing_urls, recent_incidents
 
 
+def fix_early_times(dated, now_utc):
+    """가장 새 기사도 9시간쯤 전으로 나올 때만 9시간을 더한다. 신문사가 시각을 고치면 저절로 보정을 멈춘다."""
+    times = [t for _, t in dated if t]
+    if not times:
+        return dated
+    age = now_utc - max(times)
+    if age < timedelta(hours=8, minutes=50):
+        return dated
+    return [(entry, t + timedelta(hours=9) if t else t) for entry, t in dated]
+
+
 def collect_direct_press_rss(cutoff_utc):
     collected = []
     ok_feeds = 0
-    for source_name, rss_url in DIRECT_RSS_FEEDS:
+    def fetch(feed):
         try:
-            entries = fetch_rss_entries(rss_url)
-            ok_feeds += 1
+            return fetch_rss_entries(feed[1]), None
         except Exception as e:
-            print(f"[언론사 RSS 오류] {source_name}: {e}")
+            return None, type(e).__name__
+
+    with ThreadPoolExecutor(max_workers=8) as pool:  # 여러 신문을 동시에 받아 시간을 줄인다
+        results = list(pool.map(fetch, DIRECT_RSS_FEEDS))
+
+    for (source_name, _), (entries, error) in zip(DIRECT_RSS_FEEDS, results):
+        if entries is None:
+            print(f"[언론사 RSS 오류] {source_name}: {error}")
             continue
-        for entry in entries:
-            pub_utc = parse_entry_pub_utc(entry, default_tz=KST)
+        ok_feeds += 1
+        dated = [(entry, parse_entry_pub_utc(entry, default_tz=KST)) for entry in entries]
+        if source_name in NINE_HOURS_EARLY_FEEDS:
+            dated = fix_early_times(dated, datetime.now(timezone.utc))
+        for entry, pub_utc in dated:
             if not pub_utc or pub_utc < cutoff_utc:
                 continue
             title = clean_html(getattr(entry, "title", ""))
@@ -835,59 +892,6 @@ def collect_disaster_messages(cutoff_utc):
     except Exception as e:
         print(f"[재난문자 건너뜀] {type(e).__name__}")
         return []
-
-
-def collect_naver_news_api(cutoff_utc):
-    """네이버 뉴스 검색 API(최신순) 수집 — 권한 미활성화 시 안전하게 건너뜀"""
-    if not (NAVER_CLIENT_ID and NAVER_CLIENT_SECRET):
-        return []
-
-    headers = {
-        "X-Naver-Client-Id": NAVER_CLIENT_ID,
-        "X-Naver-Client-Secret": NAVER_CLIENT_SECRET,
-    }
-    collected = []
-    ok_queries = 0
-
-    for label, query in NAVER_NEWS_QUERIES:
-        try:
-            resp = requests.get(
-                "https://openapi.naver.com/v1/search/news.json",
-                headers=headers,
-                params={"query": query, "display": 30, "sort": "date"},
-                timeout=10,
-            )
-            if resp.status_code in (401, 403):
-                print(f"[네이버 뉴스 API 건너뜀] 권한 미활성화(HTTP {resp.status_code}) -> RSS 수집만 진행")
-                return []
-            if resp.status_code != 200:
-                print(f"[네이버 뉴스 API 오류] {label}: HTTP {resp.status_code}")
-                continue
-
-            ok_queries += 1
-            for item in (resp.json().get("items") or []):
-                pub_utc = parse_rfc822_utc(item.get("pubDate"), default_tz=KST)
-                if not pub_utc or pub_utc < cutoff_utc:
-                    continue
-                title = clean_html(item.get("title", ""))
-                link = (item.get("originallink") or item.get("link") or "").strip()
-                if not title or not link:
-                    continue
-                collected.append({
-                    "source": "네이버뉴스API",
-                    "keyword": label,
-                    "title": title,
-                    "summary": clean_html(item.get("description", "")),
-                    "link": link,
-                    "pub_utc": pub_utc,
-                })
-        except Exception as e:
-            print(f"[네이버 뉴스 API 오류] {label}: {e}")
-            continue
-        time.sleep(0.3)
-
-    print(f"[네이버 뉴스 API] {ok_queries}/{len(NAVER_NEWS_QUERIES)}개 조회 / 최근 {TIME_WINDOW_MINUTES}분 원시 기사 {len(collected)}건")
-    return collected
 
 
 def collect_google_rss(cutoff_utc):
@@ -1098,10 +1102,9 @@ def process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc
     raw_articles = (
         collect_disaster_messages(cutoff_utc)
         + collect_direct_press_rss(cutoff_utc)
-        + collect_naver_news_api(cutoff_utc)
         + collect_google_rss(cutoff_utc)
     )
-    priority_map = {"구글RSS": 3, "네이버뉴스API": 2, "언론사": 1, "재난문자": 0}
+    priority_map = {"구글RSS": 3, "언론사": 1, "재난문자": 0}
     raw_articles.sort(key=lambda x: (priority_map.get(x["source"], 1), -x["pub_utc"].timestamp()))
 
     candidates = []
