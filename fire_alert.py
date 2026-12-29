@@ -1,4 +1,4 @@
-# === [v3.4.2 영업기록 보호 | v3.4.1 지역신문 확대 | v3.3 영업관리 개선 | v3.2 주소·전화 추가보고 | v3.1 S급상향알림] 재난문자 + 공식RSS + 구글뉴스 + 7일자동정리(삭제예고) ===
+# === [v3.4.3 검토중 보호 | v3.4.2 영업기록 보호 | v3.4.1 지역신문 확대 | v3.3 영업관리 개선 | v3.2 주소·전화 추가보고 | v3.1 S급상향알림] 재난문자 + 공식RSS + 구글뉴스 + 7일자동정리(삭제예고) ===
 import calendar
 import email.utils
 import hashlib
@@ -19,7 +19,7 @@ import requests
 from google import genai
 from google.genai import types
 
-VERSION_TAG = "v3.4.2 영업기록보호"
+VERSION_TAG = "v3.4.3 검토중보호"
 
 # 1. 보안 금고(Secrets)에서 설정값 불러오기
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
@@ -52,7 +52,7 @@ SHEET_TIMEOUT_SECONDS = 40       # 구글 시트 응답 제한 시간
 SOFT_LIMIT_SECONDS = 8 * 60      # 이 시간이 지나면 남은 기사는 다음 실행으로 미룸
 HARD_LIMIT_SECONDS = 15 * 60     # 어떤 이유로든 멈추면 이 시간에 강제 종료 (다음 실행이 막히지 않게)
 SAVE_LOCAL_B = False              # 지방 B급은 시트에도 저장하지 않음 (True로 바꾸면 다시 저장)
-PROTECTED_STATUS_KEYWORDS = ("선임", "수임", "계약", "진행", "보류", "연락", "방문", "관심", "상담")
+PROTECTED_STATUS_KEYWORDS = ("선임", "수임", "계약", "진행", "보류", "연락", "방문", "관심", "상담", "검토")
 DELETE_NOTICE_HOURS = range(8, 21)  # S·A급 삭제 예고를 보내는 시간대(한국 시각)
 DELETE_NOTICE_MIN_HOURS = 20      # 예고 후 최소 이 시간이 지나야 삭제
 DELETE_NOTICE_REGEX = re.compile(r"\[삭제예고 (\d{4}-\d{2}-\d{2} \d{2}:\d{2})\]")
@@ -1490,7 +1490,7 @@ def send_delete_notice(ws, now_kst):
         try:
             send_telegram(
                 f"🗑️ [삭제 예고 · S·A급 {len(part)}건]\n\n{lines}\n\n"
-                f"내일부터 시트에서 지워집니다. 남길 건은 영업상태를 '관심', '연락', '방문', '진행' 중 하나로 바꾸거나 연락일·다음 할 일·결과를 적어 주세요."
+                f"내일부터 시트에서 지워집니다. 남길 건은 영업상태를 '관심', '검토중', '연락', '방문', '진행' 중 하나로 바꾸거나 연락일·다음 할 일·결과를 적어 주세요."
             )
         except Exception as e:
             print(f"[삭제 예고 실패] {type(e).__name__} (다음 실행에서 재시도, 예고 전에는 지우지 않음)")
