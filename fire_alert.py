@@ -1,4 +1,4 @@
-# === [v3.4.1 지역신문 확대 | v3.3 영업관리 개선 | v3.2 주소·전화 추가보고 | v3.1 S급상향알림] 재난문자 + 공식RSS + 구글뉴스 + 7일자동정리(삭제예고) ===
+# === [v3.4.2 영업기록 보호 | v3.4.1 지역신문 확대 | v3.3 영업관리 개선 | v3.2 주소·전화 추가보고 | v3.1 S급상향알림] 재난문자 + 공식RSS + 구글뉴스 + 7일자동정리(삭제예고) ===
 import calendar
 import email.utils
 import hashlib
@@ -19,7 +19,7 @@ import requests
 from google import genai
 from google.genai import types
 
-VERSION_TAG = "v3.4.1 지역신문확대"
+VERSION_TAG = "v3.4.2 영업기록보호"
 
 # 1. 보안 금고(Secrets)에서 설정값 불러오기
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
@@ -1388,7 +1388,7 @@ def process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc
                 as_sheet_text(phone),
                 memo,
             ]
-            append_resp = ws.append_row(new_row, value_input_option="USER_ENTERED")
+            append_resp = ws.append_row(new_row, value_input_option="USER_ENTERED", table_range="A1:L1")
             appended_row_num = extract_appended_row_num(append_resp)
 
             existing_ids.add(art["item_id"])
@@ -1453,6 +1453,13 @@ def process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc
     )
 
 
+def is_protected_row(row):
+    """영업상태가 진행 계열이거나 연락일·다음 할 일·결과(J~L열) 중 하나라도 적혀 있으면 지우지 않는다."""
+    if any(kw in row[6] for kw in PROTECTED_STATUS_KEYWORDS):
+        return True
+    return any(str(cell).strip() for cell in row[9:12])
+
+
 def send_delete_notice(ws, now_kst):
     """내일 밤까지 7일이 지나는 S·A급을 하루 한 번 모아서 알린다. 발송된 것만 메모에 예고 시각을 적는다."""
     if now_kst.hour not in DELETE_NOTICE_HOURS:
@@ -1468,7 +1475,7 @@ def send_delete_notice(ws, now_kst):
         row_dt = parse_sheet_dt_kst(row[1])
         if not row[0].strip() or row[0].strip() == "SAMPLE001" or not row_dt or notices:
             continue
-        if not re.match(r"\[[SA]급", row[3].strip()) or any(kw in row[6] for kw in PROTECTED_STATUS_KEYWORDS):
+        if not re.match(r"\[[SA]급", row[3].strip()) or is_protected_row(row):
             continue
         if row_dt + timedelta(days=RETENTION_DAYS) < limit:
             targets.append((row_num, row))
@@ -1483,7 +1490,7 @@ def send_delete_notice(ws, now_kst):
         try:
             send_telegram(
                 f"🗑️ [삭제 예고 · S·A급 {len(part)}건]\n\n{lines}\n\n"
-                f"내일부터 시트에서 지워집니다. 남길 건은 영업상태를 '관심', '연락', '방문', '진행' 중 하나로 바꿔 주세요."
+                f"내일부터 시트에서 지워집니다. 남길 건은 영업상태를 '관심', '연락', '방문', '진행' 중 하나로 바꾸거나 연락일·다음 할 일·결과를 적어 주세요."
             )
         except Exception as e:
             print(f"[삭제 예고 실패] {type(e).__name__} (다음 실행에서 재시도, 예고 전에는 지우지 않음)")
@@ -1512,8 +1519,7 @@ def cleanup_expired_unretained_rows(ws, now_kst):
         if not row_dt or row_dt >= cutoff_kst:
             continue
 
-        sales_status = row[6].strip()
-        if any(kw in sales_status for kw in PROTECTED_STATUS_KEYWORDS):
+        if is_protected_row(row):
             protected_count += 1
             continue
 
