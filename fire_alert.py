@@ -1,4 +1,4 @@
-# === [v3.4 지역신문 확대 | v3.3 영업관리 개선 | v3.2 주소·전화 추가보고 | v3.1 S급상향알림] 재난문자 + 공식RSS + 구글뉴스 + 7일자동정리(삭제예고) ===
+# === [v3.4.1 지역신문 확대 | v3.3 영업관리 개선 | v3.2 주소·전화 추가보고 | v3.1 S급상향알림] 재난문자 + 공식RSS + 구글뉴스 + 7일자동정리(삭제예고) ===
 import calendar
 import email.utils
 import hashlib
@@ -19,7 +19,7 @@ import requests
 from google import genai
 from google.genai import types
 
-VERSION_TAG = "v3.4 지역신문확대"
+VERSION_TAG = "v3.4.1 지역신문확대"
 
 # 1. 보안 금고(Secrets)에서 설정값 불러오기
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
@@ -74,6 +74,8 @@ CAPITAL_REGION_TOKENS = (
 )
 
 # 5. 구글 뉴스 RSS 확장 키워드 (화재 + 수도권 지역지 보완 + 공사현장 산재)
+GOOGLE_DELAY_SECONDS = 2.5        # 검색 사이 간격(초)
+GOOGLE_BACKOFF_SECONDS = 8        # 거절당했을 때 쉬는 시간(초)
 GOOGLE_SEARCH_EXCLUDE = "-점검 -예방 -간담회 -훈련 -캠페인 -지도방문 -협약 -베트남 -호찌민 -비대면진료"
 GOOGLE_KEYWORD_GROUPS = [
     ("제조·공장", '(공장 OR 제조업체 OR 제조업 OR 산단 OR 공단 OR 작업장) (화재 OR 불 OR 전소 OR 완진) when:4h'),
@@ -82,10 +84,7 @@ GOOGLE_KEYWORD_GROUPS = [
     ("숙박·다중·건물", '(숙박시설 OR 모텔 OR 호텔 OR 사우나 OR 요양원 OR 오피스텔 OR 상가주택 OR 건물) (화재 OR 불) when:4h'),
     ("축사·농업·태양광", '(축사 OR 돈사 OR 계사 OR 우사 OR 양계장 OR 비닐하우스 OR 태양광) (화재 OR 불) when:4h'),
     ("대형·폐기물·대응", '(폐기물 OR 재활용 OR 지식산업센터 OR "대응 1단계" OR "대응 2단계" OR 전소 OR 연소) 화재 when:4h'),
-    ("경기남부", '(화성 OR 평택 OR 안산 OR 시흥 OR 안성 OR 오산 OR 수원 OR 용인 OR 이천 OR 여주) (화재 OR 불 OR 전소 OR 완진) when:4h'),
-    ("경기북부·김포", '(김포 OR 파주 OR 고양 OR 양주 OR 포천 OR 의정부 OR 남양주 OR 동두천 OR 연천 OR 가평) (화재 OR 불 OR 전소 OR 완진) when:4h'),
-    ("서울·경기중부", '("경기 광주" OR 성남 OR 하남 OR 부천 OR 광명 OR 군포 OR 안양 OR 서울) (화재 OR 불 OR 전소 OR 완진) when:4h'),
-    ("인천", '(인천 OR 남동공단 OR 부평 OR 강화 OR 송도 OR 검단) (화재 OR 불 OR 전소 OR 완진) when:4h'),
+    ("수도권", '(화성 OR 평택 OR 안산 OR 시흥 OR 용인 OR 김포 OR 파주 OR 포천 OR 양주 OR 남양주 OR 이천 OR 인천) (화재 OR 불 OR 전소 OR 완진) when:4h'),
     ("충청권·지역단신", '(대전 OR 세종 OR 충남 OR 충북 OR 천안 OR 청주 OR 아산 OR 음성 OR 진천 OR 당진 OR 서산) (화재 OR 불) when:4h'),
     ("지역지·뉴스1보완", '(화재 OR 전소 OR 완진) (site:joongdo.co.kr OR site:inews365.com OR site:news1.kr) when:4h'),
     ("공사현장·산재", '("건설현장" OR "공사장" OR "공사현장" OR "중대재해") (추락 OR 끼임 OR 감전 OR 붕괴 OR 매몰 OR 사망 OR 심정지) when:4h'),
@@ -172,7 +171,7 @@ DISASTER_LIST_URL = "https://www.safetydata.go.kr/disaster-data/disasterNotifica
 
 # (?<!문)화재: '문화재', '문화재단' 오탐 차단
 FIRE_SIGNAL_REGEX = re.compile(
-    r"(?<!문)화재|(?<!발)(?<!변)전소(?!미|민|연|니|현)|반소|완진|화마|불길|발화|방화|실화|소실|불타|연소\s*확대|"
+    r"(?<!문)(?<!활성)화재|(?<!발)(?<!변)전소(?!미|민|연|니|현)|반소|완진|화마|불길|발화|방화|실화|소실|불타|연소\s*확대|"
     r"대응\s*[123]단계|큰불|불나|불났|불\s*(?:나|났|번져|번지|타|탄|꺼)|"
     r"불이\s*(?:나|났|번져|번지)|"
     r"(?:공장|창고|상가|건물|주택|축사|돈사|계사|우사|양계장|시장|식당|음식점|점포|모텔|호텔|아파트|빌라|하우스|작업장|물류|센터|산단|공단|시설|서|에|로|내)\s*불(?:$|[^가-힣])"
@@ -896,7 +895,11 @@ def collect_disaster_messages(cutoff_utc):
 
 def collect_google_rss(cutoff_utc):
     collected = []
-    for group_name, group_query in GOOGLE_KEYWORD_GROUPS:
+    # 구글이 "요청이 너무 많다"(429)고 거절한 묶음은 잠시 쉬었다가 한 번 더 시도한다
+    waiting = [(group, 1) for group in GOOGLE_KEYWORD_GROUPS]
+    failed = []
+    while waiting:
+        (group_name, group_query), attempt = waiting.pop(0)
         full_query = f"{group_query} {GOOGLE_SEARCH_EXCLUDE}"
         rss_url = (
             f"https://news.google.com/rss/search?"
@@ -905,7 +908,13 @@ def collect_google_rss(cutoff_utc):
         try:
             entries = fetch_rss_entries(rss_url)
         except Exception as e:
-            print(f"[구글 RSS 오류] {group_name}: {e}")
+            code = getattr(getattr(e, "response", None), "status_code", None) or type(e).__name__
+            if attempt == 1:
+                waiting.append(((group_name, group_query), 2))
+                time.sleep(GOOGLE_BACKOFF_SECONDS)
+            else:
+                failed.append(f"{group_name}({code})")
+                time.sleep(GOOGLE_DELAY_SECONDS)
             continue
         for entry in entries:
             pub_utc = parse_entry_pub_utc(entry, default_tz=timezone.utc)
@@ -923,7 +932,9 @@ def collect_google_rss(cutoff_utc):
                 "link": link,
                 "pub_utc": pub_utc,
             })
-        time.sleep(1.2)
+        time.sleep(GOOGLE_DELAY_SECONDS)
+    if failed:
+        print(f"[구글 RSS 오류] 두 번 모두 실패: {', '.join(failed)}")
     print(f"[구글 RSS] {len(GOOGLE_KEYWORD_GROUPS)}개 그룹 / 최근 {TIME_WINDOW_MINUTES}분 원시 기사 {len(collected)}건")
     return collected
 
