@@ -141,6 +141,20 @@ PRECISE_ADDR_REGEX = re.compile(r"(?:로|길)\s*\d+|(?:동|리|가)\s*\d+(?:-\d+
 ADMIN_TOKEN_REGEX = re.compile(r"([가-힣]{2,}(?:시|군|구))")
 MEMO_ID_REGEX = re.compile(r"#([a-f0-9]{12})")
 
+# 업데이트_이력 탭 동기화 설정
+HISTORY_SHEET_NAME = "업데이트_이력"
+MEMO_FOLLOWUP_REGEX = re.compile(
+    r"^\[후속 (\d{2})/(\d{2}) (\d{2}:\d{2}) #([a-f0-9]{12})\][ \t]*(.*)$", re.MULTILINE
+)
+HISTORY_FIELD_RULES = [
+    ("진화상태", r"완진|초진|진화|진압|잔불|불길|대응 ?[123]단계"),
+    ("인명·피해규모", r"사망|숨|부상|경상|중상|연기 ?흡입|대피|구조|이송|인명|심정지|실종|전소|소실|폐사|\d+동"),
+    ("재산피해", r"재산 ?피해|피해액|\d ?(?:억|만|천만) ?\d*[^,.]{0,6}원"),
+    ("원인·감식", r"원인|감식|추정|발화|합선|누전|방화|실화"),
+    ("수사·행정·정정", r"수사|경찰|입건|체포|구속|노동부|작업중지|중대재해|정정|혐의"),
+    ("상세위치·대응", r"위치|소재|시각|시간\(|헬기|재난문자|통제|우회|장비|인력"),
+]
+
 KST = timezone(timedelta(hours=9))
 HTTP_HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; PersonalFireMonitor/3.0)"}
 
@@ -668,6 +682,95 @@ def extract_appended_row_num(append_resp):
         return None
 
 
+def as_sheet_text(value):
+    """USER_ENTERED 입력에서 숫자·수식으로 바뀌지 않도록 텍스트로 고정 (예: 9579251380e9)"""
+    s = str(value or "")
+    return f"'{s}" if s else ""
+
+
+def classify_history_fields(note):
+    names = [name for name, pattern in HISTORY_FIELD_RULES if re.search(pattern, note)]
+    return "·".join(names) if names else "후속보도"
+
+
+def infer_followup_datetime(month, day, hhmm, incident_dt):
+    """메모에는 연도가 없으므로 사고 발생일에 가장 가까운 연도를 고른다 (연말·연초 대응)"""
+    candidates = []
+    for year in (incident_dt.year - 1, incident_dt.year, incident_dt.year + 1):
+        try:
+            candidates.append(datetime.strptime(f"{year}-{month}-{day} {hhmm}", "%Y-%m-%d %H:%M").replace(tzinfo=KST))
+        except ValueError:
+            continue
+    return min(candidates, key=lambda dt: abs(dt - incident_dt)) if candidates else None
+
+
+def build_missing_history_rows(status_rows, history_rows):
+    """화재현황 메모의 [후속 ...] 줄 중 업데이트_이력에 없는 것만 이력 행으로 만든다 (기사 ID 기준 중복 방지)"""
+    recorded_ids = set()
+    for row in history_rows[1:]:
+        if len(row) > 8:
+            recorded_ids.update(re.findall(r"\b[a-f0-9]{12}\b", row[8]))
+
+    pending = []
+    for row_num, raw_row in enumerate(status_rows[1:], start=2):
+        row = raw_row + [""] * max(0, 9 - len(raw_row))
+        item_id = row[0].strip()
+        incident_dt = parse_sheet_dt_kst(row[1])
+        if not item_id or item_id == "SAMPLE001" or not incident_dt:
+            continue
+
+        memo = row[8]
+        first_line = memo.split("\n", 1)[0]
+        status_m = re.search(r"상태:([^|\n]+)", first_line)
+        damage_m = re.search(r"피해:([^|\n]+)", first_line)
+        before = " / ".join(
+            part for part in (
+                f"상태:{status_m.group(1).strip()}" if status_m else "",
+                f"피해:{damage_m.group(1).strip()}" if damage_m else "",
+            ) if part
+        )
+        title = re.sub(r"^\[[^\]]*급[^\]]*\]\s*", "", row[3].strip())
+        title = re.sub(r"\s+-\s+[^-]{2,20}$", "", title)
+
+        for month, day, hhmm, article_id, note in MEMO_FOLLOWUP_REGEX.findall(memo):
+            if article_id in recorded_ids:
+                continue
+            followup_dt = infer_followup_datetime(month, day, hhmm, incident_dt)
+            if not followup_dt:
+                continue
+            recorded_ids.add(article_id)
+            note = note.replace(ADDR_NOTIFIED_TAG, "").strip()
+            pending.append((followup_dt, [
+                as_sheet_text(item_id),
+                as_sheet_text(title),
+                as_sheet_text(row[5].strip()),
+                "후속업데이트",
+                followup_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                classify_history_fields(note),
+                as_sheet_text(before),
+                as_sheet_text(note),
+                as_sheet_text(article_id),
+                row_num,
+            ]))
+
+    pending.sort(key=lambda item: item[0])
+    return [row for _, row in pending]
+
+
+def sync_update_history(ws):
+    """메모와 이력 탭을 대조해 빠진 후속을 한 번에 추가한다. 성공하면 True."""
+    try:
+        history_ws = ws.spreadsheet.worksheet(HISTORY_SHEET_NAME)
+        new_rows = build_missing_history_rows(ws.get_all_values(), history_ws.get_all_values())
+        if new_rows:
+            history_ws.append_rows(new_rows, value_input_option="USER_ENTERED", table_range="A1:J1")
+        print(f"[이력 동기화] {HISTORY_SHEET_NAME} 추가 {len(new_rows)}건")
+        return True
+    except Exception as e:
+        print(f"[이력 동기화 실패] {type(e).__name__}: {e}")
+        return False
+
+
 def mark_keyword_followup(keyword_text):
     if "후속" in keyword_text:
         return keyword_text
@@ -849,7 +952,7 @@ def process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc
             memo = f"{memo} {ADDR_NOTIFIED_TAG}"
 
         new_row = [
-            art["item_id"],
+            as_sheet_text(art["item_id"]),
             kst_str,
             display_keyword,
             display_title,
@@ -970,7 +1073,10 @@ def main():
 
     existing_ids, existing_urls, recent_incidents = load_sheet_state(ws, now_kst)
     process_fire_news(ws, existing_ids, existing_urls, recent_incidents, now_utc)
-    cleanup_expired_unretained_rows(ws, now_kst)
+    if sync_update_history(ws):
+        cleanup_expired_unretained_rows(ws, now_kst)
+    else:
+        print("[7일 자동정리] 이력 동기화 실패로 이번 실행은 삭제를 건너뜀 (후속 기록 유실 방지)")
     if ENABLE_FIRE_AGENCY_API:
         print("[소방청 API] 비활성화 설정 상태")
 
